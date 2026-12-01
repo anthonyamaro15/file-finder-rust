@@ -62,6 +62,11 @@ unicode-width = "0.1"
 # Keep rename-only trashing until that path preserves links.
 trash = { version = "=5.2.3", default-features = false, features = ["chrono"] }
 
+[target.'cfg(windows)'.dependencies]
+# With default features off, trash needs a COM threading model on Windows or it
+# fails to compile. coinit_apartmentthreaded is the crate's own default.
+trash = { version = "=5.2.3", default-features = false, features = ["coinit_apartmentthreaded"] }
+
 [dev-dependencies]
 tempfile = "3.8"
 assert_fs = "1.1"

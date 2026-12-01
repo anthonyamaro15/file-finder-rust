@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         # ubuntu-22.04 is the release workflow's x86_64-unknown-linux-gnu runner.
-        os: [macos-15, ubuntu-22.04]
+        # windows-latest only guards the build for the Windows port; it is not supported yet.
+        os: [macos-15, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -35,7 +36,10 @@ jobs:
       - name: Check all targets
         run: cargo check --all-targets --quiet
 
+      # Not yet on Windows: known failures from tests that assume `/` as the path
+      # separator. Enable once those are fixed.
       - name: Test
+        if: runner.os != 'Windows'
         run: cargo test --quiet
 
   advisories:

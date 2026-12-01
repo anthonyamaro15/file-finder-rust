@@ -190,6 +190,8 @@ fn remove_archive(archive: &Path, file: &File) -> io::Result<()> {
             return Err(io::Error::other("it was replaced by another file"));
         }
     }
+    #[cfg(not(unix))]
+    let _ = file;
     fs::remove_file(archive)
 }
 

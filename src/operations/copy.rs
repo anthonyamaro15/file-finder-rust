@@ -109,7 +109,10 @@ fn make_directories_writable(root: &Path) {
             use std::os::unix::fs::PermissionsExt;
             permissions.set_mode(permissions.mode() | 0o700);
         }
+        // The lint warns about Unix modes; this branch only runs where it clears
+        // the read-only attribute.
         #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         let _ = fs::set_permissions(&path, permissions);
         // Read children after restoring access, including directories with mode 000.
