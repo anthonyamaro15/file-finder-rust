@@ -10,6 +10,8 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::utils::paths::canonicalize;
+
 /// How long a loaded cache is trusted before ff re-reads the folders in the background.
 /// ff's own folder changes update the index at once, so this only bounds how long
 /// folders created or removed outside ff stay unseen.
@@ -119,8 +121,8 @@ fn index_spelling(path: &Path, root: &Path) -> Option<String> {
     } else {
         expanded
     };
-    let resolved = fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let resolved = canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+    let canonical_root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let relative: PathBuf = resolved
         .strip_prefix(&canonical_root)
         .or_else(|_| absolute.strip_prefix(root))
@@ -168,7 +170,7 @@ fn now_secs() -> u64 {
 /// walks is.
 fn home_library() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
-    Some(fs::canonicalize(&home).unwrap_or(home).join("Library"))
+    Some(canonicalize(&home).unwrap_or(home).join("Library"))
 }
 
 /// Walker with the rules every index build uses: hidden and gitignored entries,
@@ -689,8 +691,8 @@ impl DirectoryIndex {
     /// Resolving the parent matches aliases such as /tmp and /private/tmp without
     /// following a link at `path` itself, which may no longer exist.
     fn index_path(&self, path: &Path) -> Option<String> {
-        let parent = fs::canonicalize(path.parent()?).ok()?;
-        let root = fs::canonicalize(&self.root).ok()?;
+        let parent = canonicalize(path.parent()?).ok()?;
+        let root = canonicalize(&self.root).ok()?;
         let relative = parent.join(path.file_name()?);
         let relative = relative.strip_prefix(&root).ok()?;
         if relative.as_os_str().is_empty() {
@@ -925,7 +927,7 @@ mod tests {
 
         fs::create_dir(real.join("alpha")).unwrap();
         index.changed(&alias.join("alpha"));
-        index.changed(&fs::canonicalize(&real).unwrap().join("alpha"));
+        index.changed(&canonicalize(&real).unwrap().join("alpha"));
 
         assert_eq!(
             index.store.directories,
@@ -1274,7 +1276,7 @@ mod tests {
         fs::create_dir(root.join("Movies")).unwrap();
         let spelled = root.join("Movies").to_string_lossy().into_owned();
         // Relative, through the resolved alias (/var vs /private/var on macOS), absolute.
-        let canonical = fs::canonicalize(root).unwrap().join("Movies");
+        let canonical = canonicalize(root).unwrap().join("Movies");
         for given in ["Movies", canonical.to_str().unwrap(), spelled.as_str()] {
             let rules = IndexRules::new(&[], &[given.to_string()], root);
             assert_eq!(

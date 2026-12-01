@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::directory_store::{below, DirectoryIndex};
 use crate::index_tree::{key, IndexTree, TreeKind};
+use crate::utils::paths::canonicalize;
 
 /// Which way the index manager shows the folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -642,7 +643,7 @@ fn folders_in(index: &DirectoryIndex, path: &str) -> usize {
 
 /// Whether `a` and `b` are the same folder, however they're spelled.
 fn same_folder(a: &Path, b: &Path) -> bool {
-    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolve = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     resolve(a) == resolve(b)
 }
 

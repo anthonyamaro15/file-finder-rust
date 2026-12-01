@@ -2,7 +2,7 @@
 //! search typed there, and its query while its results are shown. In dual pane it's a
 //! path header over each pane.
 
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ratatui::{
@@ -268,7 +268,7 @@ fn search_time(time: Duration) -> String {
 /// parent cut from the start to fit `room` columns.
 fn path(dir: &Path, room: usize, parent: Style, name: Style) -> Vec<Span<'static>> {
     let dir = replace_home_with_tilde(&dir.to_string_lossy());
-    let split = match dir.rfind('/') {
+    let split = match dir.rfind(is_separator) {
         Some(i) if i + 1 < dir.len() => i + 1,
         _ => 0,
     };
@@ -333,7 +333,7 @@ mod tests {
     /// ~/Desktop/work/projects, listing 36 items in name order.
     fn projects() -> App {
         let home = dirs::home_dir().unwrap();
-        let dir = home.join("Desktop/work/projects");
+        let dir = home.join("Desktop").join("work").join("projects");
         let files: Vec<String> = (0..36)
             .map(|i| {
                 dir.join(format!("project-{i:02}"))
@@ -378,14 +378,18 @@ mod tests {
     fn the_bar_shows_the_folder_its_order_and_its_item_count() {
         let mut app = projects();
         let theme = app.theme_colors.clone();
+        let sep = std::path::MAIN_SEPARATOR;
         let buffer = draw(&app, 100);
         let bar = text(&buffer);
-        assert!(bar.starts_with(" ~/Desktop/work/projects "), "{bar}");
+        assert!(
+            bar.starts_with(&format!(" ~{sep}Desktop{sep}work{sep}projects ")),
+            "{bar}"
+        );
         assert!(
             bar.ends_with("name ↑  ·  hidden off  ·  36 items "),
             "{bar}"
         );
-        let parent = cell(&buffer, "~/", 0);
+        let parent = cell(&buffer, &format!("~{sep}"), 0);
         assert_eq!(
             (parent.fg, parent.bg),
             (theme.light_gray, theme.statusbar_bg)
@@ -397,7 +401,10 @@ mod tests {
 
         // Too narrow for the whole path: the parent is cut from the start.
         let bar = text(&draw(&app, 50));
-        assert!(bar.starts_with(" …rk/projects  name"), "{bar}");
+        assert!(
+            bar.starts_with(&format!(" …rk{sep}projects  name")),
+            "{bar}"
+        );
 
         app.sort_type = SortType::DESC;
         app.show_hidden_files = true;

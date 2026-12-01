@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::config::get_config_dir;
 use crate::config::keymap::KeymapSettings;
 use crate::errors::{AppError, AppResult};
+use crate::utils::paths::canonicalize;
 
 /// Layout style for the main UI
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -262,7 +263,7 @@ pub fn update_ignore_paths(add: &[PathBuf], remove: &[String]) -> AppResult<()> 
 /// read-only one is refused.
 pub fn update_ignore_paths_in(path: &Path, add: &[PathBuf], remove: &[String]) -> AppResult<()> {
     let error = |message: String| AppError::Configuration { message };
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let metadata = fs::metadata(&target)
         .map_err(|e| error(format!("Can't read {}: {e}", target.display())))?;
     if metadata.permissions().readonly() {
@@ -363,15 +364,15 @@ pub fn update_ignore_paths_in(path: &Path, add: &[PathBuf], remove: &[String]) -
 /// `path` with `~` expanded and links resolved when it exists, for comparing entries.
 fn resolved(path: &Path) -> PathBuf {
     let expanded = crate::cli::path_utils::expand_home(path).unwrap_or_else(|_| path.to_path_buf());
-    fs::canonicalize(&expanded).unwrap_or(expanded)
+    canonicalize(&expanded).unwrap_or(expanded)
 }
 
 /// "~/Movies" for a folder under home, otherwise the path as given.
 fn home_relative(path: &Path) -> String {
     dirs::home_dir()
         .and_then(|home| {
-            let home = fs::canonicalize(&home).unwrap_or(home);
-            let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let home = canonicalize(&home).unwrap_or(home);
+            let path = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             path.strip_prefix(&home)
                 .ok()
                 .map(|rest| format!("~/{}", rest.display()))

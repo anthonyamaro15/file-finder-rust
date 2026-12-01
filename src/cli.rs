@@ -232,7 +232,7 @@ pub(crate) mod path_utils {
 
         // Try to canonicalize, but fall back to the absolute path if it fails
         // (e.g., if the path doesn't exist yet)
-        absolute.canonicalize().or(Ok(absolute))
+        crate::utils::paths::canonicalize(&absolute).or(Ok(absolute))
     }
 
     /// Expand ~ to the home directory
@@ -614,7 +614,8 @@ mod tests {
             start_path: start.path().to_string_lossy().into_owned(),
             ..Settings::default()
         };
-        let canonical = |dir: &tempfile::TempDir| dir.path().canonicalize().unwrap();
+        let canonical =
+            |dir: &tempfile::TempDir| crate::utils::paths::canonicalize(dir.path()).unwrap();
 
         for args in [
             vec!["ff"],
@@ -650,8 +651,7 @@ mod tests {
                 notice.unwrap(),
                 format!(
                     "root_dir '{}' {reason} — global search covers {}",
-                    root_dir
-                        .canonicalize()
+                    crate::utils::paths::canonicalize(root_dir)
                         .unwrap_or(root_dir.clone())
                         .display(),
                     start.display()
@@ -662,7 +662,10 @@ mod tests {
         let (root, notice) = resolve_index_root("~", &start);
         assert_eq!(
             (root, notice),
-            (dirs::home_dir().unwrap().canonicalize().unwrap(), None)
+            (
+                crate::utils::paths::canonicalize(dirs::home_dir().unwrap()).unwrap(),
+                None
+            )
         );
     }
 
