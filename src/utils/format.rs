@@ -1,5 +1,6 @@
 //! Formatting utilities for file sizes, counts, dates, permissions and paths.
 
+use std::path::{is_separator, MAIN_SEPARATOR_STR};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Format a count with thousands separators, e.g. 1234567 -> "1,234,567".
@@ -159,7 +160,8 @@ pub fn format_file_size(size: u64) -> String {
     }
 }
 
-/// Replace home directory prefix with ~ for display purposes.
+/// Replace home directory prefix with ~ for display purposes. The rest keeps its own
+/// separators, so it reads `~\projects` on Windows.
 ///
 /// # Examples
 /// - "/Users/foo/projects/rust" -> "~/projects/rust"
@@ -168,11 +170,10 @@ pub fn format_file_size(size: u64) -> String {
 pub fn replace_home_with_tilde(path: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
-        if path.starts_with(home_str.as_ref()) {
-            let remainder = &path[home_str.len()..];
+        if let Some(remainder) = path.strip_prefix(home_str.as_ref()) {
             if remainder.is_empty() {
                 return "~".to_string();
-            } else if remainder.starts_with('/') {
+            } else if remainder.starts_with(is_separator) {
                 return format!("~{}", remainder);
             }
         }
@@ -220,8 +221,9 @@ pub fn format_path_for_display(path: &str, max_width: usize) -> String {
     }
 
     // Step 4: Parse path components
+    let sep = MAIN_SEPARATOR_STR;
     let is_home_path = normalized.starts_with('~');
-    let is_absolute = normalized.starts_with('/');
+    let is_absolute = normalized.starts_with(is_separator);
 
     let path_without_prefix = if is_home_path {
         &normalized[1..] // Remove ~
@@ -229,8 +231,8 @@ pub fn format_path_for_display(path: &str, max_width: usize) -> String {
         &normalized
     };
 
-    let segments: Vec<&str> = path_without_prefix
-        .split('/')
+    let mut segments: Vec<&str> = path_without_prefix
+        .split(is_separator)
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -243,14 +245,20 @@ pub fn format_path_for_display(path: &str, max_width: usize) -> String {
         return truncate_end(&normalized, max_width);
     }
 
-    // Step 5: Calculate space budget
-    let prefix_len = if is_home_path {
-        2 // "~/"
+    // Step 5: Calculate space budget. What's kept whole before the segments: "~/" or
+    // "/", and on Windows the "\\" before a UNC server or a drive's "C:\".
+    let lead = if is_home_path {
+        format!("~{sep}")
+    } else if cfg!(windows) && normalized.starts_with(r"\\") {
+        r"\\".to_string()
+    } else if cfg!(windows) && !is_absolute && segments[0].ends_with(':') {
+        format!("{}{sep}", segments.remove(0))
     } else if is_absolute {
-        1 // "/"
+        sep.to_string()
     } else {
-        0
+        String::new()
     };
+    let prefix_len = lead.len();
 
     let last_segment = segments.last().unwrap();
     let last_segment_space = last_segment.len() + 1; // "/" + segment
@@ -295,19 +303,10 @@ pub fn format_path_for_display(path: &str, max_width: usize) -> String {
     }
 
     // Step 7: Reconstruct path
-    let prefix = if is_home_path { "~" } else { "" };
-    let sep = if is_home_path || is_absolute { "/" } else { "" };
-
     if result_parts.is_empty() {
-        format!("{}{}{}", prefix, sep, last_segment)
+        format!("{}{}", lead, last_segment)
     } else {
-        format!(
-            "{}{}{}/{}",
-            prefix,
-            sep,
-            result_parts.join("/"),
-            last_segment
-        )
+        format!("{}{}{}{}", lead, result_parts.join(sep), sep, last_segment)
     }
 }
 
@@ -440,6 +439,11 @@ mod tests {
 
     // Path formatting tests
 
+    /// `path` with the platform's separator, as ff spells the paths it shows.
+    fn native(path: &str) -> String {
+        path.replace('/', MAIN_SEPARATOR_STR)
+    }
+
     #[test]
     fn test_replace_home_with_tilde() {
         // Test non-home paths (always work regardless of system)
@@ -461,6 +465,59 @@ mod tests {
             // Home prefix but not at path boundary (edge case)
             let path_no_sep = format!("{}other", home_str);
             assert_eq!(replace_home_with_tilde(&path_no_sep), path_no_sep);
+        }
+    }
+
+    #[test]
+    fn home_is_replaced_before_a_native_separator() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let path = home.join("Desktop").join("work");
+        let sep = MAIN_SEPARATOR_STR;
+        assert_eq!(
+            replace_home_with_tilde(&path.to_string_lossy()),
+            format!("~{sep}Desktop{sep}work")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_keep_their_backslashes_and_unc_paths_stay_whole() {
+        let home = dirs::home_dir().unwrap();
+        let home = home.to_string_lossy();
+        assert_eq!(
+            replace_home_with_tilde(&format!(r"{home}\Desktop\work")),
+            r"~\Desktop\work"
+        );
+        assert_eq!(
+            replace_home_with_tilde(&format!(r"{home}other\x")),
+            format!(r"{home}other\x")
+        );
+        assert_eq!(
+            replace_home_with_tilde(r"\\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            format_path_for_display(r"\\server\share\dir", 40),
+            r"\\server\share\dir"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_are_compressed_with_backslashes_keeping_their_root() {
+        let tail = r"projects\rust\file-finder\src\render";
+        for (path, lead) in [
+            (format!(r"~\{tail}"), r"~\"),
+            (format!(r"C:\Users\someone\{tail}"), r"C:\"),
+            (format!(r"\\server\share\{tail}"), r"\\"),
+        ] {
+            let result = format_path_for_display(&path, 30);
+            assert!(result.len() <= 30, "{result}");
+            assert!(result.starts_with(lead), "{result}");
+            assert!(result.ends_with(r"\render"), "{result}");
+            assert!(!result.contains('/'), "{result}");
         }
     }
 
@@ -488,8 +545,8 @@ mod tests {
     #[test]
     fn test_format_path_compression() {
         // Test compression with a predictable path (starting with ~)
-        let path = "~/projects/rust/file-finder/src/render";
-        let result = format_path_for_display(path, 30);
+        let path = native("~/projects/rust/file-finder/src/render");
+        let result = format_path_for_display(&path, 30);
 
         // Should fit within width
         assert!(result.len() <= 30, "Result '{}' exceeds 30 chars", result);
@@ -501,7 +558,7 @@ mod tests {
         );
         // Should start with ~/
         assert!(
-            result.starts_with("~/"),
+            result.starts_with(&native("~/")),
             "Result '{}' doesn't start with ~/",
             result
         );
@@ -532,8 +589,8 @@ mod tests {
 
     #[test]
     fn test_format_path_absolute_non_home() {
-        let result = format_path_for_display("/etc/nginx/sites-available", 20);
-        assert!(result.starts_with("/"));
+        let result = format_path_for_display(&native("/etc/nginx/sites-available"), 20);
+        assert!(result.starts_with(MAIN_SEPARATOR_STR));
         assert!(result.len() <= 20);
     }
 

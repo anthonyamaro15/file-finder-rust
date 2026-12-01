@@ -71,7 +71,7 @@ impl Ui {
             let get_file_name = new_path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                .unwrap_or_else(|| path.rsplit(std::path::is_separator).next().unwrap_or(path))
                 .to_string();
             let create_item_list = ListFileItem {
                 label: get_file_name,
@@ -1150,8 +1150,13 @@ mod tests {
         app.view_mode = ViewMode::FullList;
         app.global_search_mode = true;
         let photos = fixture().info[1];
+        let sep = std::path::MAIN_SEPARATOR;
         let result = |path: &str, name: &str| SearchResult {
-            file_path: home.join(path).to_string_lossy().into_owned(),
+            file_path: path
+                .split('/')
+                .fold(home.clone(), |path, part| path.join(part))
+                .to_string_lossy()
+                .into_owned(),
             display_name: name.into(),
             score: 87,
             info: photos,
@@ -1164,11 +1169,14 @@ mod tests {
 
         let rows = text(&draw_left(&mut ui, &app, &settings, 60, Some(0)));
         let ff = row(&rows, "ff ");
-        assert!(ff.contains("ff ~/projects ") && !ff.contains("87"), "{ff}");
+        assert!(
+            ff.contains(&format!("ff ~{sep}projects ")) && !ff.contains("87"),
+            "{ff}"
+        );
         // A location too long for its room is cut from the start.
         let src = row(&rows, "src ");
         assert!(
-            src.contains("src …") && src.contains("/end/at/all "),
+            src.contains("src …") && src.contains(&format!("{sep}end{sep}at{sep}all ")),
             "{src}"
         );
         for name in ["ff ", "src "] {

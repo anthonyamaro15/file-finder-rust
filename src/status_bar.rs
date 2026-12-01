@@ -810,7 +810,9 @@ mod tests {
     #[test]
     fn a_global_result_says_where_it_lives() {
         let home = dirs::home_dir().unwrap();
-        let path = home.join("Desktop/work/projects/geo-pipeline");
+        let path = ["Desktop", "work", "projects", "geo-pipeline"]
+            .iter()
+            .fold(home, |path, part| path.join(part));
         let path = path.to_string_lossy().into_owned();
         let mut app = App::with_listing(listing());
         app.global_search_mode = true;
@@ -823,11 +825,12 @@ mod tests {
         }];
         app.curr_index = Some(0);
         preview(&mut app, &path, 7);
+        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(
             item(&app),
             pair(
                 "geo-pipeline/",
-                "in ~/Desktop/work/projects · 7 items · modified today 09:15"
+                &format!("in ~{sep}Desktop{sep}work{sep}projects · 7 items · modified today 09:15")
             )
         );
     }

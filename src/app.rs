@@ -19,6 +19,7 @@ use crate::watcher::{FileSystemWatcher, WatcherEvent};
 
 use crate::config::{Settings, Theme, ThemeColors};
 use crate::utils::files::{EntryInfo, Listing, SortBy, SortType};
+use crate::utils::paths::canonicalize;
 
 extern crate copypasta;
 
@@ -1340,8 +1341,8 @@ impl App {
                         || (file.file_name() == path.file_name()
                             && file
                                 .parent()
-                                .and_then(|p| p.canonicalize().ok())
-                                .zip(path.parent().and_then(|p| p.canonicalize().ok()))
+                                .and_then(|p| canonicalize(p).ok())
+                                .zip(path.parent().and_then(|p| canonicalize(p).ok()))
                                 .is_some_and(|(a, b)| a == b))
                 })
                 .cloned()

@@ -2,7 +2,6 @@
 //! dual pane (`Shift+C`/`Shift+M`), or to a folder picked by name ("Copy to…").
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -19,7 +18,7 @@ use crate::{
     },
     operations::{self, copy_dir_file_with_progress_cancellable, CopyMessage},
     status_bar::StatusBar,
-    utils::EntryInfo,
+    utils::{paths::canonicalize, EntryInfo},
 };
 
 /// Where `source` goes when copied or moved into `dest_dir`, or why it mustn't: the
@@ -35,12 +34,12 @@ pub fn transfer_destination(
         return Err(format!("Can't {verb} '{name}'"));
     };
     let folder = item_name(dest_dir);
-    let dest = fs::canonicalize(dest_dir)
+    let dest = canonicalize(dest_dir)
         .ok()
         .filter(|dest| dest.is_dir())
         .ok_or_else(|| format!("Folder '{folder}' no longer exists"))?;
     // Resolve the parent, not the item, so a link counts as itself, not its target.
-    let parent = fs::canonicalize(containing_directory_or_current(source))
+    let parent = canonicalize(containing_directory_or_current(source))
         .map_err(|e| format!("Could not read '{name}': {e}"))?;
     let item = parent.join(source_name);
     if dest.ancestors().any(|dir| same_item(dir, &item)) {
@@ -61,7 +60,7 @@ fn same_item(a: &Path, b: &Path) -> bool {
 
 #[cfg(unix)]
 fn same_file_id(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
+    use std::{fs, os::unix::fs::MetadataExt};
     match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
@@ -261,6 +260,7 @@ mod tests {
     use crate::event::background::{refresh_after_copy, tests::memory_index};
     use crossterm::event::KeyModifiers;
     use ratatui::widgets::ListState;
+    use std::fs;
     use std::time::{Duration, Instant};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn destination_refuses_a_firmlinked_spelling_of_the_item_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let project = fs::canonicalize(dir.path()).unwrap().join("proj");
+        let project = canonicalize(dir.path()).unwrap().join("proj");
         fs::create_dir_all(project.join("sub")).unwrap();
         let firmlinked = Path::new("/System/Volumes/Data")
             .join(project.strip_prefix("/").unwrap())
@@ -368,7 +368,7 @@ mod tests {
         if !firmlinked.is_dir() {
             return; // No separate data volume on this system.
         }
-        assert_ne!(fs::canonicalize(&firmlinked).unwrap(), project.join("sub"));
+        assert_ne!(canonicalize(&firmlinked).unwrap(), project.join("sub"));
 
         for (kind, verb) in [(TransferKind::Copy, "copy"), (TransferKind::Move, "move")] {
             assert_eq!(

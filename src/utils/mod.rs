@@ -2,6 +2,7 @@
 
 pub mod files;
 pub mod format;
+pub mod paths;
 
 use simplelog::*;
 use std::fs::File;

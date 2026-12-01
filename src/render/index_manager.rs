@@ -480,15 +480,16 @@ fn row_line(
     Line::from(spans)
 }
 
-/// "~ / Downloads / Apps" for the folder shown; "/" for the filesystem root.
+/// "~ / Downloads / Apps" for the folder shown, "C: / Users" on Windows; "/" for the
+/// filesystem root.
 fn crumb(folder: &Path) -> String {
     let crumb = replace_home_with_tilde(&folder.to_string_lossy())
-        .split('/')
+        .split(std::path::is_separator)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" / ");
     if crumb.is_empty() {
-        "/".to_string()
+        std::path::MAIN_SEPARATOR_STR.to_string()
     } else {
         crumb
     }
