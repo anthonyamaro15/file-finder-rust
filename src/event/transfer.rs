@@ -56,16 +56,20 @@ pub fn transfer_destination(
 /// resolved spellings (firmlinks such as /System/Volumes/Data/Users, bind mounts), so
 /// Unix compares device and inode. Links aren't followed: a link is never its target.
 fn same_item(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    a == b || same_file_id(a, b)
+}
+
+#[cfg(unix)]
+fn same_file_id(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
-        }
-    }
+}
+
+#[cfg(not(unix))]
+fn same_file_id(_a: &Path, _b: &Path) -> bool {
     false
 }
 

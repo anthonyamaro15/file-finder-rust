@@ -310,6 +310,7 @@ pub mod validation {
 #[cfg(test)]
 mod tests {
     use super::validation::validate_permissions;
+    #[cfg(unix)]
     use super::FileOperationError;
     use std::fs;
     use std::path::{Path, PathBuf};
