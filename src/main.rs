@@ -7,8 +7,7 @@ use std::{io, path::PathBuf};
 
 // External crate imports
 use crossterm::{
-    event::{self as crossterm_event, Event, KeyEventKind},
-    execute,
+    event as crossterm_event, execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use log::{debug, error, warn};
@@ -26,7 +25,7 @@ use file_finder::{
     config::keymap::Action,
     directory_store::{DirectoryIndex, IndexRules},
     event::{
-        handle_modifier_key, keymap::KeymapRuntime, search::handle_search_key,
+        handle_modifier_key, keymap::KeymapRuntime, pressed_key, search::handle_search_key,
         transfer::handle_folder_picker_key, LoopControl, LoopState,
     },
     file_reader_content::FileContent,
@@ -322,7 +321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let timeout = std::time::Duration::from_millis(100); // 100ms timeout
         if let Ok(available) = crossterm_event::poll(timeout) {
             if available {
-                if let Event::Key(key) = crossterm_event::read()? {
+                if let Some(key) = pressed_key(crossterm_event::read()?) {
                     match handle_modifier_key(key, &keymap_runtime, &mut loop_state, &mut terminal)
                     {
                         Some(LoopControl::Break) => break,
@@ -339,7 +338,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &mut terminal,
                                     &startup_paths.refresh_fallback_path,
                                 )?
-                            } else if key.kind == KeyEventKind::Press {
+                            } else {
                                 palette::handle_palette_key(
                                     key,
                                     &mut loop_state,
@@ -347,8 +346,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &mut terminal,
                                     &startup_paths.refresh_fallback_path,
                                 )?
-                            } else {
-                                LoopControl::Continue
                             };
                             match control {
                                 LoopControl::Continue => continue,
@@ -363,28 +360,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         InputMode::Visual => {
                             normal::handle_visual_key(key, &mut loop_state, &mut keymap_runtime)
                         }
-                        InputMode::WatchRename if key.kind == KeyEventKind::Press => {
-                            popups::handle_rename_key(
-                                key,
-                                &mut loop_state.app,
-                                &mut loop_state.state,
-                                &mut loop_state.status_bar,
-                                &mut loop_state.index,
-                                &startup_paths.refresh_fallback_path,
-                            )?
-                        }
-                        InputMode::WatchCreate if key.kind == KeyEventKind::Press => {
-                            popups::handle_create_key(
-                                key,
-                                &mut loop_state.app,
-                                &mut loop_state.state,
-                                &mut loop_state.status_bar,
-                                &mut loop_state.index,
-                                &startup_paths.refresh_fallback_path,
-                            )?
-                        }
+                        InputMode::WatchRename => popups::handle_rename_key(
+                            key,
+                            &mut loop_state.app,
+                            &mut loop_state.state,
+                            &mut loop_state.status_bar,
+                            &mut loop_state.index,
+                            &startup_paths.refresh_fallback_path,
+                        )?,
+                        InputMode::WatchCreate => popups::handle_create_key(
+                            key,
+                            &mut loop_state.app,
+                            &mut loop_state.state,
+                            &mut loop_state.status_bar,
+                            &mut loop_state.index,
+                            &startup_paths.refresh_fallback_path,
+                        )?,
 
-                        InputMode::Editing if key.kind == KeyEventKind::Press => {
+                        InputMode::Editing => {
                             let choose = handle_search_key(
                                 &mut loop_state.app,
                                 key.code,
@@ -435,26 +428,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         InputMode::WatchKeyBinding => {
                             popups::handle_keybinding_key(key, &mut loop_state.app)
                         }
-                        InputMode::WatchInfo if key.kind == KeyEventKind::Press => {
-                            popups::handle_info_key(key, &mut loop_state.app)
-                        }
-                        InputMode::IndexManager if key.kind == KeyEventKind::Press => {
+                        InputMode::WatchInfo => popups::handle_info_key(key, &mut loop_state.app),
+                        InputMode::IndexManager => {
                             file_finder::event::index_manager::handle_index_manager_key(
                                 key,
                                 &mut loop_state,
                             )
                         }
-                        InputMode::PickFolder if key.kind == KeyEventKind::Press => {
-                            handle_folder_picker_key(
-                                key,
-                                &mut loop_state.app,
-                                loop_state.state.selected(),
-                                &mut loop_state.status_bar,
-                                &loop_state.index.store,
-                                &mut loop_state.copy_receiver,
-                            )
-                        }
-                        _ => {}
+                        InputMode::PickFolder => handle_folder_picker_key(
+                            key,
+                            &mut loop_state.app,
+                            loop_state.state.selected(),
+                            &mut loop_state.status_bar,
+                            &loop_state.index.store,
+                            &mut loop_state.copy_receiver,
+                        ),
                     }
                 }
             }
