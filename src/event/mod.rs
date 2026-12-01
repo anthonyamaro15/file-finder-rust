@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{backend::Backend, widgets::ListState, Terminal};
 
 use crate::{
@@ -55,6 +55,16 @@ pub enum LoopControl {
     Return,
 }
 
+/// The key the main loop acts on, if any. Windows reports each key's release as well
+/// as its press (a held key repeats as presses), so only presses count, or every key
+/// would act twice.
+pub fn pressed_key(event: Event) -> Option<KeyEvent> {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
+        _ => None,
+    }
+}
+
 /// Runs before every mode's handler. Ctrl-C quits like `q`; any other Ctrl or Alt
 /// character is swallowed so it never acts as, or types, the plain character, except
 /// a Ctrl chord the keymap binds, which goes on to Normal or visual mode (never to a
@@ -82,7 +92,6 @@ pub fn handle_modifier_key<B: Backend>(
     } = loop_state;
     if key.code == KeyCode::Char('c')
         && key.modifiers.contains(KeyModifiers::CONTROL)
-        && key.kind == KeyEventKind::Press
         && may_exit(
             app,
             status_bar,
@@ -101,4 +110,36 @@ pub fn handle_modifier_key<B: Backend>(
         return None;
     }
     Some(LoopControl::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_with_kind(kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            kind,
+        ))
+    }
+
+    #[test]
+    fn pressed_key_returns_a_press() {
+        let key = pressed_key(key_with_kind(KeyEventKind::Press)).unwrap();
+        assert_eq!(key.code, KeyCode::Char('j'));
+        assert_eq!(key.kind, KeyEventKind::Press);
+    }
+
+    #[test]
+    fn pressed_key_drops_release_and_repeat() {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            assert_eq!(pressed_key(key_with_kind(kind)), None);
+        }
+    }
+
+    #[test]
+    fn pressed_key_drops_non_key_events() {
+        assert_eq!(pressed_key(Event::Resize(80, 24)), None);
+    }
 }
