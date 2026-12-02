@@ -27,7 +27,7 @@ use crate::{
         create_item_based_on_type, delete_with_progress, handle_delete_based_on_type, handle_rename,
     },
     status_bar::StatusBar,
-    utils::{check_if_exists, SortBy, SortType},
+    utils::{check_if_exists, paths::join_name, SortBy, SortType},
 };
 
 /// Rename mode: edit the new name, then rename on Enter.
@@ -65,8 +65,7 @@ pub fn handle_rename_key(
                 app.reset_create_edit_values();
             } else {
                 // proceed with operation
-                let new_path =
-                    format!("{}/{}", app.current_path_to_edit, app.create_edit_file_name);
+                let new_path = join_name(&app.current_path_to_edit, &app.create_edit_file_name);
                 if !check_if_exists(new_path.clone()) {
                     match handle_rename(app) {
                         Ok(_) => {

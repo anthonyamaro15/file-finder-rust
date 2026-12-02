@@ -211,7 +211,8 @@ pub fn render_batch_confirmation_popup(
 }
 
 /// Create the create file/dir input popup widget.
-/// Shows "Create Folder" if input ends with `/`, or "Create File" otherwise.
+/// Shows "Create Folder" if input ends with `/` (or `\` on Windows), as creating it
+/// does, or "Create File" otherwise.
 pub fn create_create_input_popup<'a>(
     input_text: &'a str,
     is_error: bool,
@@ -222,7 +223,7 @@ pub fn create_create_input_popup<'a>(
         format!("Error: {}", error_message)
     } else if input_text.is_empty() {
         "Create File/Dir".to_string()
-    } else if input_text.ends_with('/') {
+    } else if input_text.ends_with(std::path::is_separator) {
         "Create Folder".to_string()
     } else {
         "Create File".to_string()
@@ -1596,13 +1597,21 @@ mod tests {
     #[test]
     fn create_popup_title_follows_the_trailing_slash() {
         use ratatui::{buffer::Buffer, widgets::Widget};
+        // A trailing `\` makes a folder on Windows only, as creating it does.
+        let backslash = if cfg!(windows) {
+            "Create Folder"
+        } else {
+            "Create File"
+        };
         for (input, title) in [
             ("", "Create File/Dir"),
             ("Makefile", "Create File"),
             ("v1.2", "Create File"),
             ("docs/todo.md", "Create File"),
+            (r"docs\todo.md", "Create File"),
             ("photos/", "Create Folder"),
             ("v1.2/", "Create Folder"),
+            (r"photos\", backslash),
         ] {
             let area = Rect::new(0, 0, 40, 3);
             let mut buffer = Buffer::empty(area);
