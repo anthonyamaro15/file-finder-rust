@@ -941,7 +941,9 @@ mod tests {
         app.refresh_files_after_operation(listing, &mut state, Some(destination.clone()));
 
         assert_eq!(state.selected(), Some(1));
-        assert_eq!(app.get_selected_path(state.selected()), Some(destination));
+        // The listing's own entry, however the destination was spelled.
+        let listed = dir.path().join("zulu.txt").to_string_lossy().into_owned();
+        assert_eq!(app.get_selected_path(state.selected()), Some(listed));
         assert!(app.create_edit_file_name.is_empty());
     }
 
@@ -955,7 +957,13 @@ mod tests {
         let mut state = ListState::default();
         let mut status = StatusBar::new();
         let enter = KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
-        let spelled = |name: &str| root.join(name).to_string_lossy().into_owned();
+        // As a walk spells it: `/` in `name` becomes the native separator.
+        let spelled = |name: &str| {
+            name.split('/')
+                .fold(root.to_path_buf(), |path, part| path.join(part))
+                .to_string_lossy()
+                .into_owned()
+        };
 
         app.input_mode = InputMode::WatchCreate;
         app.create_edit_file_name = "alpha/inner/".into();

@@ -1,6 +1,11 @@
 use file_finder::app::{App, InputMode, SearchScope, IDE};
 use file_finder::directory_store::DirectoryStore;
 
+/// `path` with the platform's separator, as ff shows labels.
+fn native(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
 #[cfg(test)]
 mod app_creation_tests {
     use super::*;
@@ -331,7 +336,8 @@ mod filtering_tests {
             .map(|result| result.file_path.as_str())
             .collect();
 
-        assert_eq!(result_names, vec!["src/test", "tests/test"]);
+        // Labels are shown with the platform's separator.
+        assert_eq!(result_names, [native("src/test"), native("tests/test")]);
         assert_eq!(
             result_paths,
             vec!["/workspace/src/test", "/workspace/tests/test"]
@@ -363,7 +369,10 @@ mod filtering_tests {
         result_names.sort_unstable();
         result_paths.sort_unstable();
 
-        assert_eq!(result_names, vec!["projects/san-mateo", "tasks/san-mateo"]);
+        assert_eq!(
+            result_names,
+            [native("projects/san-mateo"), native("tasks/san-mateo")]
+        );
         assert_eq!(
             result_paths,
             vec![

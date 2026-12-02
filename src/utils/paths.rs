@@ -10,6 +10,22 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
+/// A test path written with `/`, spelled as a real run spells it here: unchanged off
+/// Windows; on Windows with `\`, on drive C: when absolute (`/h/a` is `C:\h\a`).
+#[cfg(test)]
+pub fn native(path: &str) -> String {
+    if cfg!(windows) {
+        let path = path.replace('/', "\\");
+        if path.starts_with('\\') {
+            format!("C:{path}")
+        } else {
+            path
+        }
+    } else {
+        path.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

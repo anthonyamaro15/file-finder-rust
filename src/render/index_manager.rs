@@ -585,7 +585,9 @@ fn bottom_line(manager: &IndexManager, theme: &ThemeColors) -> Option<Line<'stat
 mod tests {
     use super::*;
     use crate::directory_store::{DirectoryIndex, DirectoryStore, IndexRules};
+    use crate::utils::paths::native;
     use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
 
     fn screen(manager: &IndexManager, width: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
@@ -604,7 +606,7 @@ mod tests {
     }
 
     fn manager() -> (IndexManager, DirectoryIndex) {
-        let root = Path::new("/h");
+        let root = PathBuf::from(native("/h"));
         let mut store = DirectoryStore {
             directories: [
                 "work",
@@ -615,19 +617,15 @@ mod tests {
                 "Downloads/x",
             ]
             .iter()
-            .map(|dir| root.join(dir).to_string_lossy().into_owned())
+            .map(|dir| native(&format!("/h/{dir}")))
             .collect(),
-            root: Some("/h".into()),
+            root: Some(native("/h")),
             ..Default::default()
         };
-        store.excluded.insert("/h/Movies".into(), 12_000);
-        let paths = ["/h/Movies".to_string(), "/h/Downloads/big.app".to_string()];
-        let index = DirectoryIndex::new(
-            store,
-            root.to_path_buf(),
-            IndexRules::new(&[], &paths, root),
-            None,
-        );
+        store.excluded.insert(native("/h/Movies"), 12_000);
+        let paths = [native("/h/Movies"), native("/h/Downloads/big.app")];
+        let rules = IndexRules::new(&[], &paths, &root);
+        let index = DirectoryIndex::new(store, root, rules, None);
         (IndexManager::open(&index, false), index)
     }
 
@@ -682,16 +680,16 @@ mod tests {
 
     #[test]
     fn wide_names_keep_the_columns_lined_up_and_tiny_screens_draw() {
-        let root = Path::new("/h");
+        let root = PathBuf::from(native("/h"));
         let store = DirectoryStore {
             directories: ["日本語のフォルダ", "plain"]
                 .iter()
                 .map(|dir| root.join(dir).to_string_lossy().into_owned())
                 .collect(),
-            root: Some("/h".into()),
+            root: Some(native("/h")),
             ..Default::default()
         };
-        let index = DirectoryIndex::new(store, root.to_path_buf(), IndexRules::default(), None);
+        let index = DirectoryIndex::new(store, root, IndexRules::default(), None);
         let manager = IndexManager::open(&index, false);
         let rows = screen(&manager, 80);
         // Cells, not display width: the test screen stores a wide character as two.
@@ -716,7 +714,6 @@ mod tests {
 
     #[test]
     fn the_tree_view_draws_its_branches_and_the_highlighted_path() {
-        let root = Path::new("/h");
         let mut directories: Vec<String> = [
             "media",
             "media/app",
@@ -725,15 +722,20 @@ mod tests {
             "music",
         ]
         .iter()
-        .map(|dir| format!("/h/{dir}"))
+        .map(|dir| native(&format!("/h/{dir}")))
         .collect();
-        directories.extend((0..60).map(|i| format!("/h/media/app/cache/f{i}")));
+        directories.extend((0..60).map(|i| native(&format!("/h/media/app/cache/f{i}"))));
         let store = DirectoryStore {
             directories,
-            root: Some("/h".into()),
+            root: Some(native("/h")),
             ..Default::default()
         };
-        let index = DirectoryIndex::new(store, root.to_path_buf(), IndexRules::default(), None);
+        let index = DirectoryIndex::new(
+            store,
+            PathBuf::from(native("/h")),
+            IndexRules::default(),
+            None,
+        );
         let mut manager = IndexManager::open(&index, false);
         manager.switch_view(&index);
         let rows = screen(&manager, 80);
@@ -748,7 +750,7 @@ mod tests {
             rows[5].contains("● cache") && rows[5].contains("61"),
             "{text}"
         );
-        assert!(text.contains("/h/media/app"), "{text}");
+        assert!(text.contains(&native("/h/media/app")), "{text}");
 
         manager.toggle();
         let text = screen(&manager, 80).join("\n");

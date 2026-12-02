@@ -1193,7 +1193,7 @@ pub(crate) mod tests {
     #[test]
     fn failed_copy_drops_folders_a_refresh_may_have_seen() {
         let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("Projects/proj");
+        let destination = dir.path().join("Projects").join("proj");
         std::fs::create_dir(dir.path().join("Projects")).unwrap();
         let mut index = memory_index(dir.path());
         // What a refresh walking the partial copy would have recorded.
@@ -1231,7 +1231,7 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let source = dir.path().join("proj");
             std::fs::create_dir_all(source.join("sub")).unwrap();
-            let destination = dir.path().join("Projects/proj");
+            let destination = dir.path().join("Projects").join("proj");
             std::fs::create_dir_all(&destination).unwrap();
             if !exists {
                 std::fs::remove_dir(&destination).unwrap();
@@ -1297,7 +1297,7 @@ pub(crate) mod tests {
         app.start_job(
             "move",
             "Moving 'proj'…".into(),
-            vec![root.join("proj"), root.join("Projects/proj")],
+            vec![root.join("proj"), root.join("Projects").join("proj")],
             move |cancel| {
                 crate::operations::move_file_or_dir_cancellable(&source, &dest_dir, &cancel)
                     .map(|()| "Moved".to_string())
@@ -1331,10 +1331,15 @@ pub(crate) mod tests {
         );
 
         assert_eq!(app.delete_path, None);
-        let expected: Vec<String> = ["Projects", "Projects/proj", "Projects/proj/sub"]
-            .iter()
-            .map(|name| spelled(&root.join(name)))
-            .collect();
+        let projects = root.join("Projects");
+        let expected: Vec<String> = [
+            projects.clone(),
+            projects.join("proj"),
+            projects.join("proj").join("sub"),
+        ]
+        .iter()
+        .map(|path| spelled(path))
+        .collect();
         assert_eq!(indexed(&index), expected);
     }
 
