@@ -22,7 +22,7 @@ version = "0.3.2"  # Update this when releasing a new version
 edition = "2021"
 repository = "https://github.com/anthonyamaro15/file-finder-rust"
 homepage = "https://github.com/anthonyamaro15/file-finder-rust"
-description = "A blazing-fast TUI file finder with fuzzy search, ranking, and IDE integration"
+description = "Type a folder's name and you're there: a TUI that indexes every folder under your home for instant search, then cds your shell into the result"
 license = "MIT"
 
 [lib]
