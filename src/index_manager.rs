@@ -350,7 +350,12 @@ impl IndexManager {
         self.final_off()
             .filter(|off| *off != path && below(path, off).is_some())
             .min_by_key(|off| off.len())
-            .map(|off| off.rsplit('/').next().unwrap_or(off).to_string())
+            .map(|off| {
+                off.rsplit(std::path::is_separator)
+                    .next()
+                    .unwrap_or(off)
+                    .to_string()
+            })
     }
 
     /// `␣`: switch the highlighted folder, unless it's inside a folder that's off.
@@ -664,10 +669,13 @@ fn hidden_folders(folder: &Path) -> usize {
 mod tests {
     use super::*;
     use crate::directory_store::{DirectoryStore, IndexRules};
+    use crate::utils::paths::native;
 
-    /// An index of `root` holding `dirs` (below it), excluding `excluded` with counts.
-    fn index(root: &Path, dirs: &[&str], excluded: &[(&str, usize)]) -> DirectoryIndex {
-        let spell = |dir: &str| root.join(dir).to_string_lossy().into_owned();
+    /// An index of `root` holding `dirs` (below it), excluding `excluded` with counts,
+    /// all written with `/` and spelled as a real run spells them.
+    fn index(root: &str, dirs: &[&str], excluded: &[(&str, usize)]) -> DirectoryIndex {
+        let spell = |dir: &str| native(&format!("{root}/{dir}"));
+        let root = PathBuf::from(native(root));
         let paths: Vec<String> = excluded.iter().map(|(path, _)| spell(path)).collect();
         let mut store = DirectoryStore {
             directories: dirs.iter().map(|dir| spell(dir)).collect(),
@@ -677,12 +685,8 @@ mod tests {
         for (path, count) in excluded {
             store.excluded.insert(spell(path), *count);
         }
-        DirectoryIndex::new(
-            store,
-            root.to_path_buf(),
-            IndexRules::new(&[], &paths, root),
-            None,
-        )
+        let rules = IndexRules::new(&[], &paths, &root);
+        DirectoryIndex::new(store, root, rules, None)
     }
 
     type Shown = (String, Option<usize>, bool, usize);
@@ -718,7 +722,7 @@ mod tests {
     #[test]
     fn rows_are_the_subfolders_biggest_first_with_excluded_ones_and_what_is_off_inside() {
         let index = index(
-            Path::new("/h"),
+            "/h",
             &[
                 "work",
                 "work/a",
@@ -746,7 +750,7 @@ mod tests {
     #[test]
     fn toggles_wait_to_be_saved_and_change_the_total_they_will_leave() {
         let index = index(
-            Path::new("/h"),
+            "/h",
             &["work", "work/a", "work/b", "music"],
             &[("Movies", 5)],
         );
@@ -763,8 +767,8 @@ mod tests {
         assert_eq!(
             manager.changes(),
             (
-                vec![PathBuf::from("/h/work")],
-                vec!["/h/Movies".to_string()]
+                vec![PathBuf::from(native("/h/work"))],
+                vec![native("/h/Movies")]
             )
         );
 
@@ -775,11 +779,7 @@ mod tests {
 
     #[test]
     fn a_folder_off_inside_another_one_switched_off_counts_once() {
-        let index = index(
-            Path::new("/h"),
-            &["work", "work/a", "work/a/b", "music"],
-            &[],
-        );
+        let index = index("/h", &["work", "work/a", "work/a/b", "music"], &[]);
         let mut manager = IndexManager::open(&index, false);
         select(&mut manager, "work");
         manager.open_highlighted(&index).unwrap();
@@ -792,37 +792,33 @@ mod tests {
 
     #[test]
     fn opening_goes_down_one_folder_and_back_stops_at_the_root() {
-        let index = index(
-            Path::new("/h"),
-            &["work", "work/a", "music"],
-            &[("Movies", 2)],
-        );
+        let index = index("/h", &["work", "work/a", "music"], &[("Movies", 2)]);
         let mut manager = IndexManager::open(&index, false);
 
         select(&mut manager, "Movies");
         let refused = manager.open_highlighted(&index).unwrap_err();
         assert!(refused.starts_with("Movies is off"), "{refused}");
-        assert_eq!(manager.folder, PathBuf::from("/h"));
+        assert_eq!(manager.folder, PathBuf::from(native("/h")));
 
         select(&mut manager, "work");
         manager.open_highlighted(&index).unwrap();
-        assert_eq!(manager.folder, PathBuf::from("/h/work"));
+        assert_eq!(manager.folder, PathBuf::from(native("/h/work")));
         assert_eq!(shown(&manager), [row("a", 1, false, 0)]);
         manager.back(&index);
         manager.back(&index);
-        assert_eq!(manager.folder, PathBuf::from("/h"));
+        assert_eq!(manager.folder, PathBuf::from(native("/h")));
         assert_eq!(manager.highlighted().unwrap().name, "work");
     }
 
     #[test]
     fn reload_keeps_the_highlight_and_the_unsaved_changes() {
-        let mut index = index(Path::new("/h"), &["work", "music", "music/x"], &[]);
+        let mut index = index("/h", &["work", "music", "music/x"], &[]);
         let mut manager = IndexManager::open(&index, false);
         select(&mut manager, "work");
         manager.toggle();
-        index.store.directories.push("/h/art".into());
-        index.store.directories.push("/h/art/a".into());
-        index.store.directories.push("/h/art/b".into());
+        index.store.directories.push(native("/h/art"));
+        index.store.directories.push(native("/h/art/a"));
+        index.store.directories.push(native("/h/art/b"));
 
         manager.reload(&index);
         assert_eq!(manager.highlighted().unwrap().name, "work");
@@ -834,7 +830,7 @@ mod tests {
     fn a_folders_share_counts_the_changes_inside_it() {
         // work holds 4: itself, big, big/x and small.
         let index = index(
-            Path::new("/h"),
+            "/h",
             &["work", "work/big", "work/big/x", "work/small", "music"],
             &[],
         );
@@ -852,7 +848,7 @@ mod tests {
 
     #[test]
     fn a_folder_switched_on_inside_one_that_stays_off_changes_nothing() {
-        let index = index(Path::new("/h"), &["music"], &[("work", 3), ("work/a", 2)]);
+        let index = index("/h", &["music"], &[("work", 3), ("work/a", 2)]);
         let mut manager = IndexManager::open(&index, false);
         select(&mut manager, "work");
         manager.toggle(); // on
@@ -866,13 +862,13 @@ mod tests {
 
     #[test]
     fn a_walk_landing_recounts_the_waiting_changes() {
-        let mut index = index(Path::new("/h"), &["work", "work/a", "music"], &[]);
+        let mut index = index("/h", &["work", "work/a", "music"], &[]);
         let mut manager = IndexManager::open(&index, false);
         select(&mut manager, "work");
         manager.toggle();
         assert_eq!(manager.total_after().0, 1);
-        for dir in ["/h/work/b", "/h/work/c"] {
-            index.store.directories.push(dir.into());
+        for dir in ["/h/work/b", "/h/work/c"].map(native) {
+            index.store.directories.push(dir);
         }
         manager.reload(&index);
         assert_eq!(manager.total_after().0, 1);
@@ -882,7 +878,7 @@ mod tests {
     #[test]
     fn folders_never_indexed_get_no_row_and_unknown_counts_say_so() {
         // ~/Library holds an exclusion but isn't indexed itself: no row for it.
-        let mut index = index(Path::new("/h"), &["music"], &[("Library/Caches", 9)]);
+        let mut index = index("/h", &["music"], &[("Library/Caches", 9)]);
         let manager = IndexManager::open(&index, false);
         assert_eq!(shown(&manager), [row("music", 1, false, 0)]);
 
@@ -890,8 +886,8 @@ mod tests {
         index.store.excluded.clear();
         index.set_rules(IndexRules::new(
             &[],
-            &["/h/old".to_string()],
-            Path::new("/h"),
+            &[native("/h/old")],
+            Path::new(&native("/h")),
         ));
         let mut manager = IndexManager::open(&index, false);
         select(&mut manager, "old");
@@ -902,11 +898,16 @@ mod tests {
     #[test]
     fn a_root_of_slash_lists_its_folders() {
         let store = DirectoryStore {
-            directories: vec!["/usr".into(), "/usr/bin".into(), "/opt".into()],
-            root: Some("/".into()),
+            directories: ["/usr", "/usr/bin", "/opt"].map(native).to_vec(),
+            root: Some(native("/")),
             ..Default::default()
         };
-        let index = DirectoryIndex::new(store, PathBuf::from("/"), IndexRules::default(), None);
+        let index = DirectoryIndex::new(
+            store,
+            PathBuf::from(native("/")),
+            IndexRules::default(),
+            None,
+        );
         let manager = IndexManager::open(&index, false);
         assert_eq!(
             shown(&manager),
@@ -938,7 +939,7 @@ mod tests {
             dirs.extend((0..n).map(|i| format!("{parent}/f{i}")));
         }
         let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-        index(Path::new("/h"), &dirs, &[])
+        index("/h", &dirs, &[])
     }
 
     fn tree_names(manager: &IndexManager) -> Vec<String> {
@@ -968,7 +969,7 @@ mod tests {
         manager.switch_view(&index);
         assert_eq!(
             (manager.view, manager.folder.as_path()),
-            (IndexView::ByFolder, Path::new("/h"))
+            (IndexView::ByFolder, Path::new(&native("/h")))
         );
         assert_eq!(manager.highlighted().unwrap().name, "media");
 
@@ -977,7 +978,7 @@ mod tests {
         manager.move_highlight(1);
         assert_eq!(manager.highlighted().unwrap().name, "cache");
         manager.switch_view(&index);
-        assert_eq!(manager.folder, PathBuf::from("/h/media/app"));
+        assert_eq!(manager.folder, PathBuf::from(native("/h/media/app")));
         assert_eq!(manager.highlighted().unwrap().name, "cache");
     }
 
@@ -987,7 +988,7 @@ mod tests {
         let mut manager = IndexManager::open(&index, false);
         manager.switch_view(&index);
         manager.toggle(); // media / app: switches app, the deepest of the chain
-        assert_eq!(manager.changes().0, [PathBuf::from("/h/media/app")]);
+        assert_eq!(manager.changes().0, [PathBuf::from(native("/h/media/app"))]);
         assert_eq!(tree_names(&manager), ["media / app", "2 smaller"]);
         let app = manager.highlighted().unwrap().clone();
         assert!(manager.is_off(&app));
@@ -1006,7 +1007,7 @@ mod tests {
         manager.toggle(); // app, holding cache
         assert_eq!(
             manager.changes(),
-            (vec![PathBuf::from("/h/media/app")], vec![])
+            (vec![PathBuf::from(native("/h/media/app"))], vec![])
         );
         assert_eq!(manager.unsaved(), 1);
     }
@@ -1020,13 +1021,16 @@ mod tests {
         manager.tree_open(&index).unwrap();
         assert_eq!(
             (manager.view, manager.folder.as_path()),
-            (IndexView::ByFolder, Path::new("/h/media/app/cache"))
+            (
+                IndexView::ByFolder,
+                Path::new(&native("/h/media/app/cache"))
+            )
         );
 
         manager.switch_view(&index);
         manager.move_highlight(10); // "2 smaller" at the top level: work and music
         manager.tree_open(&index).unwrap();
-        assert_eq!(manager.folder, PathBuf::from("/h"));
+        assert_eq!(manager.folder, PathBuf::from(native("/h")));
         assert_eq!(manager.highlighted().unwrap().name, "work");
     }
 
@@ -1066,19 +1070,24 @@ mod tests {
             all.extend((0..*n).map(|i| format!("{parent}/f{i}")));
         }
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
-        index(Path::new("/h"), &all, &[])
+        index("/h", &all, &[])
     }
 
     #[test]
     fn a_root_of_slash_has_a_tree() {
-        let mut dirs: Vec<String> = vec!["/usr".into(), "/usr/lib".into(), "/opt".into()];
-        dirs.extend((0..60).map(|i| format!("/usr/lib/f{i}")));
+        let mut dirs: Vec<String> = ["/usr", "/usr/lib", "/opt"].map(native).to_vec();
+        dirs.extend((0..60).map(|i| native(&format!("/usr/lib/f{i}"))));
         let store = DirectoryStore {
             directories: dirs,
-            root: Some("/".into()),
+            root: Some(native("/")),
             ..Default::default()
         };
-        let index = DirectoryIndex::new(store, PathBuf::from("/"), IndexRules::default(), None);
+        let index = DirectoryIndex::new(
+            store,
+            PathBuf::from(native("/")),
+            IndexRules::default(),
+            None,
+        );
         let mut manager = IndexManager::open(&index, false);
         manager.switch_view(&index);
         assert_eq!(tree_names(&manager), ["usr / lib", "1 smaller"]);
@@ -1086,7 +1095,7 @@ mod tests {
 
     #[test]
     fn keys_on_an_empty_tree_do_nothing() {
-        let index = index(Path::new("/h"), &[], &[]);
+        let index = index("/h", &[], &[]);
         let mut manager = IndexManager::open(&index, false);
         manager.switch_view(&index);
         assert!(manager.tree_visible().is_empty());
@@ -1150,7 +1159,10 @@ mod tests {
         assert_eq!(manager.highlighted().unwrap().name, "cache");
         // cache stops being a line: the index grows elsewhere until it's small.
         for i in 0..3000 {
-            index.store.directories.push(format!("/h/music/g{i}"));
+            index
+                .store
+                .directories
+                .push(native(&format!("/h/music/g{i}")));
         }
         manager.refresh(&index);
         let shown = manager.tree_visible();
@@ -1203,5 +1215,24 @@ mod tests {
             .unwrap();
         assert_eq!(tree.nodes[smaller].row.count, Some(48));
         assert_eq!(manager.smaller_after(&tree, smaller), 6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_inside_one_off_names_it_on_windows() {
+        let store = DirectoryStore {
+            directories: vec![r"C:\h\media".into(), r"C:\h\media\app".into()],
+            root: Some(r"C:\h".into()),
+            ..Default::default()
+        };
+        let index = DirectoryIndex::new(store, PathBuf::from(r"C:\h"), IndexRules::default(), None);
+        let mut manager = IndexManager::open(&index, false);
+        manager.toggle(); // media
+        assert_eq!(
+            manager.off_holder(r"C:\h\media\app").as_deref(),
+            Some("media")
+        );
+        assert_eq!(manager.off_holder(r"C:\h\media"), None);
+        assert_eq!(manager.off_holder(r"C:\h\mediaX"), None);
     }
 }

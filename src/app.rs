@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf, MAIN_SEPARATOR_STR};
 use std::sync::{atomic::AtomicBool, mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -218,7 +218,7 @@ fn path_label_components(file_path: &str) -> Vec<String> {
 
 fn suffix_label(components: &[String], depth: usize) -> String {
     let start = components.len().saturating_sub(depth.max(1));
-    components[start..].join("/")
+    components[start..].join(MAIN_SEPARATOR_STR)
 }
 
 fn apply_short_unique_display_names(search_results: &mut [SearchResult]) {
@@ -389,8 +389,8 @@ struct WordMatch {
 
 /// Match one word against a folder: its name at full weight, else the best folder above
 /// it (below the index root) at a third; a folder above found as typed beats letters
-/// scattered through the name. A word with `/` matches the whole path, as does a
-/// one-word query that nothing else matched.
+/// scattered through the name. A word with a separator matches the whole path, as does
+/// a one-word query that nothing else matched.
 fn match_word(
     matcher: &SkimMatcherV2,
     file_path: &str,
@@ -405,7 +405,7 @@ fn match_word(
         in_name: false,
         fuzzy: fuzzy / 3,
     };
-    if word.contains('/') {
+    if word.contains(is_separator) {
         let fuzzy = matcher.fuzzy_match(file_path, word)?;
         return Some(anywhere(fuzzy, i64::from(contains_word(file_path, word))));
     }
@@ -430,7 +430,7 @@ fn match_word(
     // Skip the folders above at once when they can't hold the word.
     let could_be_above = !ascii || has_letters_in_order(above, word);
     for folder in above
-        .split('/')
+        .split(is_separator)
         .filter(|folder| could_be_above && !folder.is_empty())
     {
         if let Some(fuzzy) = fuzzy(folder) {
@@ -467,7 +467,9 @@ fn global_search_score(
     let name = folder_name(file_path);
     let below_root = file_path
         .strip_prefix(root)
-        .filter(|rest| rest.is_empty() || rest.starts_with('/') || root.ends_with('/'))
+        .filter(|rest| {
+            rest.is_empty() || rest.starts_with(is_separator) || root.ends_with(is_separator)
+        })
         .unwrap_or(file_path);
     let above = below_root.strip_suffix(name).unwrap_or(below_root);
     let (mut as_typed, mut whole_name, mut in_name, mut fuzzy) = (0i64, 0i64, 0i64, 0i64);
@@ -488,7 +490,7 @@ fn global_search_score(
     {
         whole_name = 1;
     }
-    let depth = below_root.matches('/').count().min(63) as i64;
+    let depth = below_root.matches(is_separator).count().min(63) as i64;
     Some(
         (as_typed.min(63) << 36)
             | (whole_name << 35)
@@ -521,6 +523,8 @@ pub fn global_search_results(
         return Vec::new();
     }
     let directories = &store.directories;
+    // Folders are spelled with the native separator, so on Windows a typed `/` means `\`.
+    let query = query.replace('/', MAIN_SEPARATOR_STR);
     // Repeated words add nothing; past 15 the score can't tell more words apart.
     let mut words: Vec<&str> = Vec::new();
     for word in query.split_whitespace() {
@@ -2127,6 +2131,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::paths::native;
     use std::path::PathBuf;
 
     #[test]
@@ -2165,16 +2170,51 @@ mod tests {
         }
     }
 
+    /// The folders of `paths` matching `query`, best first. The index holds them as a
+    /// real run spells them here; results are reported as `paths` writes them.
     fn search_paths(paths: &[&str], root: &str, query: &str) -> Vec<String> {
         let mut store = DirectoryStore::new();
         for path in paths {
-            store.insert(path);
+            store.insert(&native(path));
         }
-        store.root = Some(root.to_string());
+        store.root = Some(native(root));
         global_search_results(&store, query, 10)
             .into_iter()
-            .map(|result| result.file_path)
+            .map(|result| {
+                let written = paths.iter().find(|path| native(path) == result.file_path);
+                written.unwrap().to_string()
+            })
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn global_search_takes_windows_paths_apart() {
+        let (src, work, deep) = (
+            r"C:\Users\me\src\app",
+            r"C:\Users\me\work\app",
+            r"C:\Users\me\src\app\deep\app",
+        );
+        let mut store = DirectoryStore::new();
+        for path in [deep, work, src] {
+            store.insert(path);
+        }
+        store.root = Some(r"C:\".into());
+        let search = |query: &str| global_search_results(&store, query, 10);
+        let paths = |query: &str| -> Vec<String> {
+            search(query).into_iter().map(|r| r.file_path).collect()
+        };
+
+        // A typed `/` or `\` matches the separators in the path.
+        let typed = paths("src/app");
+        assert!(typed.contains(&src.to_string()) && !typed.contains(&work.to_string()));
+        assert_eq!(paths(r"src\app"), typed);
+        // Folders above the name count, and shallower folders (below C:\) come first.
+        assert_eq!(paths("work app"), [work]);
+        assert_eq!(paths("app"), [src, work, deep]);
+        // Same-named folders are told apart with the native separator.
+        let labels: Vec<String> = search("app").into_iter().map(|r| r.display_name).collect();
+        assert_eq!(labels, [r"src\app", r"work\app", r"deep\app"]);
     }
 
     #[test]

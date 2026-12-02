@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::path::{is_separator, Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -285,7 +285,7 @@ pub fn needs_refresh(built_at: SystemTime, now: SystemTime) -> bool {
 /// The part of `path` below `dir` ("" for `dir` itself), or `None` outside it.
 pub(crate) fn below<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(dir)?;
-    (rest.is_empty() || rest.starts_with(MAIN_SEPARATOR)).then_some(rest)
+    (rest.is_empty() || rest.starts_with(is_separator)).then_some(rest)
 }
 
 /// The folder index ff searches. ff's own folder changes update it at once and save
@@ -766,6 +766,7 @@ pub fn build_directory_from_store_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::MAIN_SEPARATOR;
     use tempfile::tempdir;
 
     /// An index of `root` as a full build makes it, never saved.
@@ -782,10 +783,28 @@ mod tests {
             .store
             .directories
             .iter()
-            .map(|dir| below(dir, root).unwrap().to_string())
+            .map(|dir| slashed(below(dir, root).unwrap()))
             .collect();
         dirs.sort();
         dirs
+    }
+
+    /// `rest` of an indexed path written with `/`, as the tests expect it; it must be
+    /// spelled with the native separator only, as a walk spells it.
+    fn slashed(rest: &str) -> String {
+        if MAIN_SEPARATOR == '/' {
+            return rest.to_string();
+        }
+        assert!(!rest.contains('/'), "not spelled natively: {rest}");
+        rest.replace(MAIN_SEPARATOR, "/")
+    }
+
+    /// `path` below `root`, written with `/`, spelled as a walk spells it.
+    fn spelled(root: &Path, path: &str) -> String {
+        path.split('/')
+            .fold(root.to_path_buf(), |path, part| path.join(part))
+            .to_string_lossy()
+            .into_owned()
     }
 
     #[test]
@@ -890,7 +909,7 @@ mod tests {
         let mut index = index_over(root, &[]);
         // Stale entries for the new name, e.g. a folder deleted outside ff.
         index.store.insert(root.join("omega").to_str().unwrap());
-        index.store.insert(root.join("omega/old").to_str().unwrap());
+        index.store.insert(&spelled(root, "omega/old"));
 
         fs::rename(root.join("alpha"), root.join("omega")).unwrap();
         index.renamed(&root.join("alpha"), &root.join("omega"));
@@ -1048,7 +1067,7 @@ mod tests {
             let walker = index_walker(root, &rules, keep);
             let mut dirs: Vec<String> = walk_directories(&walker)
                 .iter()
-                .map(|dir| below(dir, home.to_str().unwrap()).unwrap().to_string())
+                .map(|dir| slashed(below(dir, home.to_str().unwrap()).unwrap()))
                 .collect();
             dirs.sort();
             dirs
@@ -1316,7 +1335,7 @@ mod tests {
             ["/Movies2", "/go", "/go/pkg", "/gopher", "/work"]
         );
         let movies = root.join("Movies").to_string_lossy().into_owned();
-        let app = root.join("work/app").to_string_lossy().into_owned();
+        let app = spelled(&root, "work/app");
         assert_eq!(index.store.excluded.get(&movies), Some(&3));
         assert_eq!(index.store.excluded.get(&app), Some(&1));
         assert!(index.is_refreshing());
@@ -1403,7 +1422,7 @@ mod tests {
         fs::rename(root.join("Movies"), root.join("Films")).unwrap();
         let moved = index.renamed(&root.join("Movies"), &root.join("Films"));
 
-        let spell = |path: &str| root.join(path).to_string_lossy().into_owned();
+        let spell = |path: &str| spelled(root, path);
         // Each settings.toml entry as written, and where its folder is now.
         assert_eq!(
             moved,
@@ -1483,6 +1502,21 @@ mod tests {
         fs::rename(root.join("a"), root.join("b")).unwrap();
         index.renamed(&root.join("a"), &root.join("b"));
         assert_eq!(listed(&index), ["/b"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn below_takes_windows_paths_apart() {
+        assert_eq!(below(r"C:\h\a\b", r"C:\h"), Some(r"\a\b"));
+        assert_eq!(below(r"C:\h", r"C:\h"), Some(""));
+        assert_eq!(below(r"C:\hat", r"C:\h"), None);
+        assert_eq!(below(r"D:\h\a", r"C:\h"), None);
+        let rules = IndexRules {
+            ignore_paths: vec![r"C:\h\Movies".into()],
+            ..Default::default()
+        };
+        assert!(rules.excludes(r"C:\h\Movies\CapCut"));
+        assert!(!rules.excludes(r"C:\h\Movies2"));
     }
 
     #[test]

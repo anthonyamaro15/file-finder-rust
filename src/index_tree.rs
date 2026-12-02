@@ -3,6 +3,7 @@
 //! "… N smaller" lines.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{is_separator, Path};
 
 use crate::directory_store::{below, DirectoryIndex};
 use crate::index_manager::IndexRow;
@@ -177,35 +178,28 @@ fn nodes(index: &DirectoryIndex) -> Vec<TreeNode> {
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut by_depth: Vec<(usize, &str)> = Vec::with_capacity(total);
+    // A filesystem root ("/", or a drive such as C:\) holds everything but itself.
+    let whole_drive = root.ends_with(is_separator) && Path::new(&root).parent().is_none();
     for dir in &index.store.directories {
-        // Below the root ("/" holds everything but itself).
-        let inside = if root == "/" {
-            dir != "/"
+        let inside = if whole_drive {
+            *dir != root
         } else {
             below(dir, &root).is_some_and(|rest| !rest.is_empty())
         };
         if !inside {
             continue;
         }
-        let parent = dir
-            .rsplit_once('/')
-            .map_or(root.as_str(), |(parent, _)| parent);
-        let parent = if parent.is_empty() { "/" } else { parent };
-        children.entry(parent).or_default().push(dir.as_str());
+        children
+            .entry(parent_of(dir, &root))
+            .or_default()
+            .push(dir.as_str());
         counts.insert(dir.as_str(), 1);
-        by_depth.push((
-            dir.bytes().filter(|&byte| byte == b'/').count(),
-            dir.as_str(),
-        ));
+        by_depth.push((dir.matches(is_separator).count(), dir.as_str()));
     }
     by_depth.sort_unstable_by_key(|(depth, _)| std::cmp::Reverse(*depth));
     for (_, dir) in &by_depth {
         let count = counts[dir];
-        let parent = dir
-            .rsplit_once('/')
-            .map_or(root.as_str(), |(parent, _)| parent);
-        let parent = if parent.is_empty() { "/" } else { parent };
-        if let Some(parent_count) = counts.get_mut(parent) {
+        if let Some(parent_count) = counts.get_mut(parent_of(dir, &root)) {
             *parent_count += count;
         }
     }
@@ -313,31 +307,44 @@ fn add_children(
 }
 
 fn name_of(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    path.rsplit(is_separator).next().unwrap_or(path)
+}
+
+/// The folder holding `dir`, or `root` if none: Path's parent, so the separator of a
+/// root stays on it ("/" for /usr, C:\ for C:\Users).
+fn parent_of<'a>(dir: &'a str, root: &'a str) -> &'a str {
+    match Path::new(dir).parent().and_then(Path::to_str) {
+        Some(parent) if !parent.is_empty() => parent,
+        _ => root,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::directory_store::{DirectoryStore, IndexRules};
-    use std::path::Path;
+    use crate::utils::paths::native;
+    use std::path::PathBuf;
 
     /// An index of /h holding `dirs` plus `n` filler folders under `filler`.
     fn index(dirs: &[&str], filler: &[(&str, usize)]) -> DirectoryIndex {
-        let mut directories: Vec<String> = dirs.iter().map(|dir| format!("/h/{dir}")).collect();
+        let mut directories: Vec<String> = dirs
+            .iter()
+            .map(|dir| native(&format!("/h/{dir}")))
+            .collect();
         for (parent, n) in filler {
             for i in 0..*n {
-                directories.push(format!("/h/{parent}/f{i}"));
+                directories.push(native(&format!("/h/{parent}/f{i}")));
             }
         }
         let store = DirectoryStore {
             directories,
-            root: Some("/h".into()),
+            root: Some(native("/h")),
             ..Default::default()
         };
         DirectoryIndex::new(
             store,
-            Path::new("/h").to_path_buf(),
+            PathBuf::from(native("/h")),
             IndexRules::default(),
             None,
         )
@@ -423,7 +430,7 @@ mod tests {
         // "b-c" and "b.d" sort before "b/" but aren't inside it; b holds only e.
         let e = tree.nodes.iter().find(|node| node.row.name == "e").unwrap();
         assert_eq!((e.prefix.as_str(), e.row.count), ("b / ", Some(71)));
-        assert_eq!(e.row.path, "/h/a/b/e");
+        assert_eq!(e.row.path, native("/h/a/b/e"));
         let a = &tree.nodes[0];
         assert_eq!(
             (a.prefix.as_str(), a.row.name.as_str(), a.row.count),
@@ -448,5 +455,30 @@ mod tests {
         let rebuilt = IndexTree::build(&index, Some(&tree));
         assert_eq!(rebuilt.nodes[rebuilt.cursor].row.name, "work");
         assert!(rebuilt.chosen.contains_key(&tree.nodes[0].row.path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_holds_every_folder_on_it() {
+        let mut directories: Vec<String> = vec![
+            r"C:\Users".into(),
+            r"C:\Users\me".into(),
+            r"C:\Windows".into(),
+        ];
+        directories.extend((0..60).map(|i| format!(r"C:\Users\me\f{i}")));
+        let store = DirectoryStore {
+            directories,
+            root: Some(r"C:\".into()),
+            ..Default::default()
+        };
+        let index = DirectoryIndex::new(store, PathBuf::from(r"C:\"), IndexRules::default(), None);
+        let tree = IndexTree::build(&index, None);
+        assert_eq!(lines(&tree), ["  Users / me 61", "… 1 smaller 1"]);
+        let me = &tree.nodes[0];
+        assert_eq!(
+            (me.head.as_str(), me.row.path.as_str()),
+            (r"C:\Users", r"C:\Users\me")
+        );
+        assert_eq!(tree.nodes[1].row.path, r"C:\");
     }
 }
