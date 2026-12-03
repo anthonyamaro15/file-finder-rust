@@ -68,6 +68,9 @@ trash = { version = "=5.2.3", default-features = false, features = ["chrono"] }
 # With default features off, trash needs a COM threading model on Windows or it
 # fails to compile. coinit_apartmentthreaded is the crate's own default.
 trash = { version = "=5.2.3", default-features = false, features = ["coinit_apartmentthreaded"] }
+# Local time with the time zone's rules for each year, and opening folders to set
+# their times. Already in the tree through other dependencies.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Time"] }
 
 [dev-dependencies]
 tempfile = "3.8"

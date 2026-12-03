@@ -159,25 +159,17 @@ fn write_entries(
 /// Modification time as a ZIP (DOS) date in local time, which is how ff and unzip read it
 /// back. It has 2 s resolution and only covers 1980–2107.
 fn zip_time(metadata: &Metadata) -> Option<DateTime> {
-    #[cfg(unix)]
-    {
-        let local = crate::utils::format::local_time(metadata.modified().ok()?)?;
-        let field = |value: i32| u8::try_from(value).ok();
-        DateTime::from_date_and_time(
-            u16::try_from(local.tm_year + 1900).ok()?,
-            field(local.tm_mon + 1)?,
-            field(local.tm_mday)?,
-            field(local.tm_hour)?,
-            field(local.tm_min)?,
-            field(local.tm_sec)?,
-        )
-        .ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
+    let local = crate::utils::format::local_time(metadata.modified().ok()?)?;
+    let field = |value: i32| u8::try_from(value).ok();
+    DateTime::from_date_and_time(
+        u16::try_from(local.tm_year + 1900).ok()?,
+        field(local.tm_mon + 1)?,
+        field(local.tm_mday)?,
+        field(local.tm_hour)?,
+        field(local.tm_min)?,
+        field(local.tm_sec)?,
+    )
+    .ok()
 }
 
 /// Remove `archive` only while it is still the file this job created.
@@ -433,5 +425,50 @@ mod tests {
 
         let (archive, _) = compress(&tmp.path().join("here")).unwrap();
         assert_eq!(entry_names(&archive), ["here"]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn entries_keep_their_local_modified_time_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("notes.txt");
+        fs::write(&source, "alpha").unwrap();
+        // An even second, since ZIP times have 2 s resolution.
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_592_224_498);
+        OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+
+        let (archive, file) = reserve_archive(&source).unwrap();
+        compress_to_zip(&source, &archive, file, &AtomicBool::new(false)).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let stored = zip.by_index(0).unwrap().last_modified().unwrap();
+        let local = crate::utils::format::local_time(modified).unwrap();
+        assert_eq!(
+            (
+                i32::from(stored.year()),
+                i32::from(stored.month()),
+                i32::from(stored.day()),
+                i32::from(stored.hour()),
+                i32::from(stored.minute()),
+                i32::from(stored.second()),
+            ),
+            (
+                local.tm_year + 1900,
+                local.tm_mon + 1,
+                local.tm_mday,
+                local.tm_hour,
+                local.tm_min,
+                local.tm_sec,
+            )
+        );
     }
 }
