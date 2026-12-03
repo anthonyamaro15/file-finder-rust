@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf};
 use std::sync::{atomic::AtomicBool, mpsc};
 use std::thread;
 
@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 use crate::app::App;
 use crate::errors::{validation, FileOperationError, FileOperationResult};
 use crate::operations::copy::copy_dir_file_helper_cancellable;
+use crate::utils::paths::join_name;
 
 /// Progress message for delete operations.
 #[derive(Debug, Clone)]
@@ -242,7 +243,7 @@ pub fn create_new_dir(current_file_path: String, new_item: String) -> FileOperat
     // Validate the directory name
     validation::validate_filename(&new_item)?;
 
-    let append_path = format!("{}/{}", current_file_path, new_item);
+    let append_path = join_name(&current_file_path, &new_item);
     let path = Path::new(&append_path);
 
     // Validate that the directory doesn't already exist
@@ -272,7 +273,7 @@ pub fn create_new_file(current_file_path: String, file_name: String) -> FileOper
     // Validate the filename
     validation::validate_filename(&file_name)?;
 
-    let append_path = format!("{}/{}", current_file_path, file_name);
+    let append_path = join_name(&current_file_path, &file_name);
     let path = Path::new(&append_path);
 
     // Validate that the file doesn't already exist
@@ -299,28 +300,32 @@ pub fn create_new_file(current_file_path: String, file_name: String) -> FileOper
 /// Create a file, or a folder when the name ends with `/`. Folders on the way
 /// (`docs/todo.md`, `a/b/c/`) are created too, or reused if they exist; if a later
 /// step fails, the ones created here are removed again. Returns the top-most new
-/// entry, so its folders can be indexed.
+/// entry, so its folders can be indexed. On Windows `\` works wherever `/` does.
 pub fn create_item_based_on_type(
     current_file_path: String,
     new_item: String,
 ) -> FileOperationResult<PathBuf> {
-    if new_item.starts_with('/') {
+    if let Some(first) = new_item.chars().next().filter(|&c| is_separator(c)) {
         return Err(FileOperationError::invalid_name(
-            new_item,
-            "Cannot start with / (names are relative to this folder)",
+            &new_item,
+            &format!("Cannot start with {first} (names are relative to this folder)"),
         ));
     }
-    if new_item.contains("//") {
+    if let Some((a, b)) = new_item
+        .chars()
+        .zip(new_item.chars().skip(1))
+        .find(|&(a, b)| is_separator(a) && is_separator(b))
+    {
         return Err(FileOperationError::invalid_name(
-            new_item,
-            "Cannot contain //",
+            &new_item,
+            &format!("Cannot contain {a}{b}"),
         ));
     }
-    let is_dir = new_item.ends_with('/');
+    let is_dir = new_item.ends_with(is_separator);
     let names: Vec<&str> = new_item
-        .strip_suffix('/')
+        .strip_suffix(is_separator)
         .unwrap_or(&new_item)
-        .split('/')
+        .split(is_separator)
         .collect();
     for name in &names {
         validation::validate_filename(name)?;
@@ -461,8 +466,8 @@ pub fn handle_rename(app: &App) -> FileOperationResult<()> {
     // Validate the new filename
     validation::validate_filename(&app.create_edit_file_name)?;
 
-    let curr_path = format!("{}/{}", app.current_path_to_edit, app.current_name_to_edit);
-    let new_path = format!("{}/{}", app.current_path_to_edit, app.create_edit_file_name);
+    let curr_path = join_name(&app.current_path_to_edit, &app.current_name_to_edit);
+    let new_path = join_name(&app.current_path_to_edit, &app.create_edit_file_name);
 
     let old_path = Path::new(&curr_path);
     let new_path_obj = Path::new(&new_path);

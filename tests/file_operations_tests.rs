@@ -171,6 +171,34 @@ mod file_creation_tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn create_item_takes_a_backslash_like_a_slash_on_windows() {
+        let temp_dir = tempdir().unwrap();
+        let dir = temp_dir.path();
+
+        assert_eq!(create(dir, r"docs\todo.md").unwrap(), dir.join("docs"));
+        assert!(dir.join("docs").join("todo.md").is_file());
+        assert_eq!(create(dir, r"a\b\").unwrap(), dir.join("a"));
+        assert!(dir.join("a").join("b").is_dir());
+        assert_eq!(create(dir, r"a/b\c\").unwrap(), dir.join(r"a\b\c"));
+        assert!(dir.join("a").join("b").join("c").is_dir());
+        // Spelled natively, not C:\…\docs/more.md.
+        let created = create(dir, "docs/more.md").unwrap();
+        assert_eq!(
+            created.to_str().unwrap(),
+            format!(r"{}\docs\more.md", dir.display())
+        );
+
+        let before = tree(dir);
+        for name in [
+            r"\", r"\abs", r"a\\b", r"a/\b", r"a\/", r"a\..\b", r"C:\x", "C:x",
+        ] {
+            assert!(create(dir, name).is_err(), "{name:?}");
+        }
+        assert_eq!(tree(dir), before);
+    }
+
     #[cfg(unix)]
     #[test]
     fn create_item_never_goes_through_a_link() {
@@ -192,12 +220,14 @@ mod file_creation_tests {
         let dir = temp_dir.path();
         fs::create_dir_all(dir.join("keep/old")).unwrap();
         // Each name is valid, but the whole path grows past the system limit, so the
-        // folders near the start get created before a later one fails.
+        // folders near the start get created before a later one fails. 170 names of 200
+        // pass even Windows' 32,767-character limit for long paths, not just PATH_MAX.
         let long = "d".repeat(200);
-        let name = format!("keep/{}/end.txt", vec![long.as_str(); 30].join("/"));
+        let name = format!("keep/{}/end.txt", vec![long.as_str(); 170].join("/"));
 
         assert!(create(dir, &name).is_err());
-        assert_eq!(tree(dir), ["keep", "keep/old"]);
+        let old = Path::new("keep").join("old").display().to_string();
+        assert_eq!(tree(dir), ["keep".to_string(), old]);
     }
 }
 

@@ -367,15 +367,20 @@ fn resolved(path: &Path) -> PathBuf {
     canonicalize(&expanded).unwrap_or(expanded)
 }
 
-/// "~/Movies" for a folder under home, otherwise the path as given.
+/// "~/Movies" for a folder under home, otherwise the path as given. The "~/…" form uses
+/// `/` on every platform, so the file works on another machine and needs no escaping;
+/// it's read back with either separator.
 fn home_relative(path: &Path) -> String {
     dirs::home_dir()
         .and_then(|home| {
             let home = canonicalize(&home).unwrap_or(home);
             let path = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            path.strip_prefix(&home)
-                .ok()
-                .map(|rest| format!("~/{}", rest.display()))
+            path.strip_prefix(&home).ok().map(|rest| {
+                let rest = rest
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                format!("~/{rest}")
+            })
         })
         .unwrap_or_else(|| path.display().to_string())
 }
@@ -484,6 +489,38 @@ show_borders = true
         update_ignore_paths_in(&file, &[], &[movies.to_string_lossy().into_owned()]).unwrap();
         let settings: Settings = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(settings.ignore_paths, ["/mine"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_ignore_paths_writes_a_folder_under_home_with_forward_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        fs::write(&file, "").unwrap();
+        let home = dirs::home_dir().unwrap();
+        let movies = home.join("ff-no-such-folder").join("Movies");
+        assert!(movies
+            .to_string_lossy()
+            .contains(r"ff-no-such-folder\Movies"));
+
+        update_ignore_paths_in(&file, std::slice::from_ref(&movies), &[]).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let settings: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(settings.ignore_paths, ["~/ff-no-such-folder/Movies"]);
+        // The same folder spelled natively isn't added twice, and removing it by its full
+        // path, or as "~\…", removes the "~/…" entry.
+        update_ignore_paths_in(&file, std::slice::from_ref(&movies), &[]).unwrap();
+        let settings: Settings = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(settings.ignore_paths.len(), 1);
+        for gone in [
+            movies.to_string_lossy().into_owned(),
+            r"~\ff-no-such-folder\Movies".to_string(),
+        ] {
+            fs::write(&file, &text).unwrap();
+            update_ignore_paths_in(&file, &[], std::slice::from_ref(&gone)).unwrap();
+            let settings: Settings = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            assert!(settings.ignore_paths.is_empty(), "{gone}");
+        }
     }
 
     #[cfg(unix)]

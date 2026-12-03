@@ -171,10 +171,18 @@ mod tests {
         let text = fs::read_to_string(&settings_file).unwrap();
         assert!(text.starts_with("# mine\n"), "{text}");
         let settings: Settings = toml::from_str(&text).unwrap();
-        assert_eq!(
-            settings.ignore_paths,
-            [root.join("Movies").to_string_lossy()]
-        );
+        // Written "~/…" when the temp folder is under home, as it is on Windows.
+        let home = crate::utils::paths::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let canonical = crate::utils::paths::canonicalize(root.join("Movies")).unwrap();
+        let written = match canonical.strip_prefix(&home) {
+            Ok(rest) => format!(
+                "~/{}",
+                rest.to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+            ),
+            Err(_) => root.join("Movies").to_string_lossy().into_owned(),
+        };
+        assert_eq!(settings.ignore_paths, [written]);
         let movies = root.join("Movies").to_string_lossy().into_owned();
         assert_eq!(index.rules().ignore_paths, std::slice::from_ref(&movies));
         assert_eq!(index.store.excluded.get(&movies), Some(&3));

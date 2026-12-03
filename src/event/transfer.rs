@@ -121,8 +121,9 @@ fn item_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// Picker rows for `query`: a typed folder path (absolute or starting with `~`) first,
-/// then the folder index's matches, found and ranked exactly as global search does.
+/// Picker rows for `query`: a typed folder path (absolute, such as `C:\…` or `\\server\…`
+/// on Windows, or starting with `~`) first, spelled natively, then the folder index's
+/// matches, found and ranked exactly as global search does.
 pub fn folder_picker_results(
     query: &str,
     store: &DirectoryStore,
@@ -133,7 +134,7 @@ pub fn folder_picker_results(
         return Vec::new();
     }
     let mut results = global_search_results(store, query, max_results);
-    if query.starts_with('/') || query.starts_with('~') {
+    if Path::new(query).is_absolute() || query.starts_with('~') {
         let typed: PathBuf = expand_home(Path::new(query))
             .unwrap_or_else(|_| PathBuf::from(query))
             .components()
@@ -554,7 +555,7 @@ mod tests {
             "/r/photos",
             "/r/proj-notes",
         ] {
-            store.insert(path);
+            store.insert(&crate::utils::paths::native(path));
         }
         store.insert(typed.to_str().unwrap());
 
@@ -593,6 +594,35 @@ mod tests {
             folder_picker_results("~", &store, 500)[0].file_path,
             home.to_string_lossy()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picker_takes_a_typed_windows_path_with_either_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = dir.path().join("Typed");
+        fs::create_dir(&typed).unwrap();
+        let store = DirectoryStore::new();
+        let native = typed.to_str().unwrap();
+        // C:\…\Typed, C:/…/Typed and a mix all name it, spelled with `\`.
+        for query in [
+            native.to_string(),
+            native.replace('\\', "/"),
+            format!("{}/", native.replace('\\', "/")),
+            format!("{native}\\"),
+        ] {
+            let results = folder_picker_results(&query, &store, 500);
+            assert_eq!(paths(&results), [native], "{query}");
+            assert_eq!(results[0].display_name, "Typed");
+        }
+        // ~\ as well as ~/
+        let home = dirs::home_dir().unwrap();
+        for query in [r"~\", "~/"] {
+            let results = folder_picker_results(query, &store, 500);
+            assert_eq!(results[0].file_path, home.to_string_lossy(), "{query}");
+        }
+        // A lone `\` is relative to the current drive: not taken as a typed path.
+        assert!(folder_picker_results(r"\Windows", &store, 500).is_empty());
     }
 
     #[test]

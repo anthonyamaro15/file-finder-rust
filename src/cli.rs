@@ -235,10 +235,13 @@ pub(crate) mod path_utils {
         crate::utils::paths::canonicalize(&absolute).or(Ok(absolute))
     }
 
-    /// Expand ~ to the home directory
+    /// Expand ~ to the home directory: `~` alone, or `~/…` (also `~\…` on Windows)
     pub(crate) fn expand_home(path: &Path) -> io::Result<PathBuf> {
         if let Some(path_str) = path.to_str() {
-            if let Some(remainder) = path_str.strip_prefix("~/") {
+            if let Some(remainder) = path_str
+                .strip_prefix('~')
+                .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+            {
                 if let Some(home) = dirs::home_dir() {
                     return Ok(home.join(remainder));
                 }
@@ -404,6 +407,31 @@ pub fn compute_effective_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_home_expands_a_leading_tilde_only() {
+        use path_utils::expand_home;
+        let home = dirs::home_dir().unwrap();
+        let expand = |path: &str| expand_home(Path::new(path)).unwrap();
+        assert_eq!(expand("~"), home);
+        assert_eq!(expand("~/a"), home.join("a"));
+        for kept in ["~a", "a/~/b", "/a"] {
+            assert_eq!(expand(kept), Path::new(kept));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_home_takes_a_backslash_on_windows() {
+        use path_utils::expand_home;
+        let home = dirs::home_dir().unwrap();
+        let expanded = expand_home(Path::new(r"~\Documents\notes")).unwrap();
+        assert_eq!(expanded, home.join("Documents").join("notes"));
+        assert_eq!(
+            expanded.to_string_lossy(),
+            format!(r"{}\Documents\notes", home.display())
+        );
+    }
 
     #[test]
     fn shell_script_uses_private_result_file() {

@@ -1313,6 +1313,21 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()]
         );
+        // settings.toml writes "~/a/b" with `/` everywhere; read back natively, as are
+        // "~\a\b" and "a/b" relative to the root.
+        let nested = home.join("ff-no-such-folder").join("deeper");
+        for given in [
+            "~/ff-no-such-folder/deeper",
+            &format!("~{0}ff-no-such-folder{0}deeper", std::path::MAIN_SEPARATOR),
+            "ff-no-such-folder/deeper",
+        ] {
+            let rules = IndexRules::new(&[], &[given.to_string()], &home);
+            assert_eq!(
+                rules.ignore_paths,
+                [nested.to_string_lossy().into_owned()],
+                "{given}"
+            );
+        }
         // Names are compared lowercased, in a stable order.
         let rules = IndexRules::names(&["Target".to_string(), "node_modules".to_string()]);
         assert_eq!(rules.ignore_directories, ["node_modules", "target"]);
