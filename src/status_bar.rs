@@ -484,7 +484,7 @@ pub fn item_text(app: &App, today: LocalStamp) -> (String, String) {
             .map(|stamp| format!("modified {}", modified_text(stamp, today))),
     );
     if info.kind.is_some() && !global {
-        details.push(format_permissions(&info));
+        details.extend(format_permissions(&info));
     }
     (name, details.join(" · "))
 }
@@ -603,24 +603,21 @@ pub(crate) fn type_label(path: &Path) -> String {
 
 /// Unix-style permissions of what the item is (a link's target): "drwxr-xr-x".
 #[cfg(unix)]
-fn format_permissions(info: &EntryInfo) -> String {
+fn format_permissions(info: &EntryInfo) -> Option<String> {
     let file_type = if info.is_dir() { 'd' } else { '-' };
-    format!(
+    Some(format!(
         "{}{}",
         file_type,
         crate::utils::format::permission_bits(info.mode)
-    )
+    ))
 }
 
+/// Windows has no permission bits, only the read-only attribute: "read-only" for a
+/// file that has it, else nothing. On a folder the attribute only marks it as
+/// customised (Documents and Desktop have it), so it says nothing there.
 #[cfg(not(unix))]
-fn format_permissions(info: &EntryInfo) -> String {
-    if info.is_dir() {
-        "d---------".to_string()
-    } else if info.mode & 0o222 == 0 {
-        "-r--r--r--".to_string()
-    } else {
-        "-rw-rw-rw-".to_string()
-    }
+fn format_permissions(info: &EntryInfo) -> Option<String> {
+    (!info.is_dir() && info.mode & 0o222 == 0).then(|| "read-only".to_string())
 }
 
 #[cfg(test)]
@@ -630,6 +627,17 @@ mod tests {
     use crate::pane::Pane;
     use crate::utils::files::Listing;
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    /// How the fixture's folders and files end their details: their permissions on
+    /// Unix, and nothing on Windows, where none of them is read-only.
+    #[cfg(unix)]
+    const FOLDER_PERMISSIONS: &str = " · drwxr-xr-x";
+    #[cfg(unix)]
+    const FILE_PERMISSIONS: &str = " · -rw-r--r--";
+    #[cfg(not(unix))]
+    const FOLDER_PERMISSIONS: &str = "";
+    #[cfg(not(unix))]
+    const FILE_PERMISSIONS: &str = "";
 
     /// What the fixture's dates are judged against.
     const TODAY: LocalStamp = LocalStamp {
@@ -732,7 +740,7 @@ mod tests {
         let mut app = App::with_listing(listing());
         let without_count = pair(
             "geo-pipeline/",
-            "folder · modified today 09:15 · drwxr-xr-x",
+            &format!("folder · modified today 09:15{FOLDER_PERMISSIONS}"),
         );
         assert_eq!(item(&app), without_count);
 
@@ -743,13 +751,16 @@ mod tests {
         preview(&mut app, "/w/geo-pipeline", 7);
         let with_count = pair(
             "geo-pipeline/",
-            "folder · 7 items · modified today 09:15 · drwxr-xr-x",
+            &format!("folder · 7 items · modified today 09:15{FOLDER_PERMISSIONS}"),
         );
         assert_eq!(item(&app), with_count);
 
         // Another folder's preview gives no count.
         app.curr_index = Some(3);
-        assert_eq!(item(&app), pair("folder-03/", "folder · drwxr-xr-x"));
+        assert_eq!(
+            item(&app),
+            pair("folder-03/", &format!("folder{FOLDER_PERMISSIONS}"))
+        );
 
         // The line: the name bright, its details muted.
         app.curr_index = Some(0);
@@ -778,7 +789,13 @@ mod tests {
             .unwrap();
 
         let line = text(terminal.backend().buffer());
-        assert!(line.contains(" a-screenshot-na… "), "{line}");
+        // Windows shows no permissions here, which leaves the name more room.
+        let name = if cfg!(unix) {
+            " a-screenshot-na… "
+        } else {
+            " a-screenshot-name-far-t… "
+        };
+        assert!(line.contains(name), "{line}");
         assert!(
             line.contains("TypeScript · 2.2 MB · modified Oct 12"),
             "{line}"
@@ -793,7 +810,7 @@ mod tests {
             item(&app),
             pair(
                 "data.ts",
-                "TypeScript · 2.2 MB · modified Oct 12 · -rw-r--r--"
+                &format!("TypeScript · 2.2 MB · modified Oct 12{FILE_PERMISSIONS}")
             )
         );
         app.curr_index = Some(2);
@@ -801,10 +818,57 @@ mod tests {
             item(&app),
             pair(
                 "logo.png",
-                "PNG image · 4.0 KB · modified Oct 23 2024 · -rw-r--r--"
+                &format!("PNG image · 4.0 KB · modified Oct 23 2024{FILE_PERMISSIONS}")
             )
         );
         assert_eq!(type_label(Path::new("/w/notes")), "file");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_item_says_so_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "1").unwrap();
+        let details = |path: &Path| {
+            let mut app = App::with_listing(Listing {
+                files: vec![path.to_string_lossy().into_owned()],
+                info: vec![EntryInfo::read(path)],
+            });
+            app.curr_index = Some(0);
+            item(&app).1
+        };
+        let writable_details = details(&path);
+        assert!(
+            writable_details.starts_with("text · 1 B · modified ")
+                && !writable_details.contains("read-only"),
+            "{writable_details}"
+        );
+
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let read_only = details(&path);
+        // So the folder can be removed.
+        std::fs::set_permissions(&path, writable).unwrap();
+        assert!(
+            read_only.starts_with("text · 1 B · modified "),
+            "{read_only}"
+        );
+        assert!(read_only.ends_with(" · read-only"), "{read_only}");
+
+        // On a folder the attribute doesn't stop anything, so it isn't shown.
+        let folder = dir.path().join("docs");
+        std::fs::create_dir(&folder).unwrap();
+        let plain = std::fs::metadata(&folder).unwrap().permissions();
+        let mut marked = plain.clone();
+        marked.set_readonly(true);
+        std::fs::set_permissions(&folder, marked).unwrap();
+        let folder_details = details(&folder);
+        // So the folder can be removed.
+        std::fs::set_permissions(&folder, plain).unwrap();
+        assert!(!folder_details.contains("read-only"), "{folder_details}");
     }
 
     #[test]
@@ -887,13 +951,19 @@ mod tests {
         assert_eq!(position(&app), "left pane · 12/36");
         app.active_pane = PanePosition::Right;
         assert_eq!(position(&app), "right pane · 3/9");
-        assert_eq!(item(&app), pair("f2/", "folder · drwxr-xr-x"));
+        assert_eq!(
+            item(&app),
+            pair("f2/", &format!("folder{FOLDER_PERMISSIONS}"))
+        );
         let buffer = draw(&app, true);
         assert!(text(&buffer).contains("right pane · 3/9 "));
         // The classic style's box says the same.
         let screen = text(&draw(&app, false));
         assert!(screen.contains("right pane · 3/9"), "{screen}");
-        assert!(screen.contains("f2/  folder · drwxr-xr-x"), "{screen}");
+        assert!(
+            screen.contains(&format!("f2/  folder{FOLDER_PERMISSIONS}")),
+            "{screen}"
+        );
     }
 
     #[test]

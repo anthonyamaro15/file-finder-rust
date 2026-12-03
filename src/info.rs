@@ -107,6 +107,12 @@ impl ItemInfo {
             rows.push(("Permissions", permissions(metadata.mode())));
             rows.push(("Owner", owner(metadata.uid(), metadata.gid())));
         }
+        // Windows has no permission bits, only the read-only attribute, and on a folder
+        // that only marks it as customised.
+        #[cfg(not(unix))]
+        if !file_type.is_dir() && metadata.permissions().readonly() {
+            rows.push(("Permissions", "read-only".into()));
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let folder_count = file_type.is_dir().then(|| {
@@ -427,5 +433,31 @@ mod tests {
         assert_eq!(row("Size"), Some("6 B (6 bytes)"));
         assert_eq!(row("Contents"), None);
         assert!(info.folder_count.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_info_shows_dates_and_only_the_read_only_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "abc").unwrap();
+        let permissions_row = |path: &Path| {
+            let info = ItemInfo::read(path).unwrap();
+            assert!(info.rows.iter().any(|(label, _)| *label == "Modified"));
+            info.rows
+                .iter()
+                .find(|(label, _)| *label == "Permissions")
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(permissions_row(&path), None);
+
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let read_only = permissions_row(&path);
+        // So the folder can be removed.
+        fs::set_permissions(&path, writable).unwrap();
+        assert_eq!(read_only.as_deref(), Some("read-only"));
     }
 }

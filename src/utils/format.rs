@@ -37,28 +37,20 @@ const MONTHS: [&str; 12] = [
 /// Local date and time like "Oct 24, 2026 at 3:41 PM", or `None` when the system
 /// can't convert it.
 pub fn format_local_time(time: SystemTime) -> Option<String> {
-    #[cfg(unix)]
-    {
-        let local = local_time(time)?;
-        let hour = match local.tm_hour % 12 {
-            0 => 12,
-            hour => hour,
-        };
-        Some(format!(
-            "{} {}, {} at {}:{:02} {}",
-            MONTHS.get(usize::try_from(local.tm_mon).ok()?)?,
-            local.tm_mday,
-            local.tm_year + 1900,
-            hour,
-            local.tm_min,
-            if local.tm_hour < 12 { "AM" } else { "PM" }
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (time, UNIX_EPOCH);
-        None
-    }
+    let local = local_time(time)?;
+    let hour = match local.tm_hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    Some(format!(
+        "{} {}, {} at {}:{:02} {}",
+        MONTHS.get(usize::try_from(local.tm_mon).ok()?)?,
+        local.tm_mday,
+        local.tm_year + 1900,
+        hour,
+        local.tm_min,
+        if local.tm_hour < 12 { "AM" } else { "PM" }
+    ))
 }
 
 /// `time` broken down in the local time zone, or `None` when the system can't convert it.
@@ -76,6 +68,51 @@ pub fn local_time(time: SystemTime) -> Option<libc::tm> {
     Some(local)
 }
 
+/// `time` broken down in the local time zone, using the zone's daylight saving rules
+/// for that year, or `None` when the system can't convert it. `tm_wday`, `tm_yday` and
+/// `tm_isdst` are left at zero.
+#[cfg(windows)]
+pub fn local_time(time: SystemTime) -> Option<libc::tm> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx,
+        DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+    };
+
+    // FILETIME counts 100 ns intervals since 1601.
+    const UNIX_EPOCH_INTERVALS: i128 = 116_444_736_000_000_000;
+    let intervals = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_INTERVALS + (after.as_nanos() / 100) as i128,
+        Err(before) => UNIX_EPOCH_INTERVALS - (before.duration().as_nanos() / 100) as i128,
+    };
+    let intervals = u64::try_from(intervals).ok()?;
+    let file_time = FILETIME {
+        dwLowDateTime: intervals as u32,
+        dwHighDateTime: (intervals >> 32) as u32,
+    };
+    // SAFETY: zero is valid for these plain structs, and every pointer refers to a live value.
+    let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        if GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
+            || FileTimeToSystemTime(&file_time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    // SAFETY: zero is valid for tm.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = i32::from(local.wYear) - 1900;
+    tm.tm_mon = i32::from(local.wMonth) - 1;
+    tm.tm_mday = i32::from(local.wDay);
+    tm.tm_hour = i32::from(local.wHour);
+    tm.tm_min = i32::from(local.wMinute);
+    tm.tm_sec = i32::from(local.wSecond);
+    Some(tm)
+}
+
 /// A moment's local calendar date and time, worked out once when an item is read so
 /// that drawing never asks the time zone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,22 +127,14 @@ pub struct LocalStamp {
 
 /// `time` in the local time zone, or `None` when the system can't convert it.
 pub fn local_stamp(time: SystemTime) -> Option<LocalStamp> {
-    #[cfg(unix)]
-    {
-        let local = local_time(time)?;
-        Some(LocalStamp {
-            year: local.tm_year + 1900,
-            month: u8::try_from(local.tm_mon).ok()?,
-            day: u8::try_from(local.tm_mday).ok()?,
-            hour: u8::try_from(local.tm_hour).ok()?,
-            minute: u8::try_from(local.tm_min).ok()?,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = time;
-        None
-    }
+    let local = local_time(time)?;
+    Some(LocalStamp {
+        year: local.tm_year + 1900,
+        month: u8::try_from(local.tm_mon).ok()?,
+        day: u8::try_from(local.tm_mday).ok()?,
+        hour: u8::try_from(local.tm_hour).ok()?,
+        minute: u8::try_from(local.tm_min).ok()?,
+    })
 }
 
 /// A list's label for a modified time, by its calendar day and year against `today`:
@@ -365,6 +394,55 @@ mod tests {
                     format!("{month} {}, 2026 at {time}", local.tm_mday)
                 );
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_time_reads_the_same_in_any_time_zone_on_windows() {
+        use windows_sys::Win32::System::Time::{
+            GetTimeZoneInformationForYear, TIME_ZONE_INFORMATION,
+        };
+        // SAFETY: zero is valid for the struct; a null zone means the machine's own.
+        let mut zone: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            unsafe { GetTimeZoneInformationForYear(2026, std::ptr::null(), &mut zone) },
+            0
+        );
+        // Minutes ahead of UTC outside and during daylight saving time.
+        let standard = -(zone.Bias + zone.StandardBias);
+        let daylight = -(zone.Bias + zone.DaylightBias);
+
+        let mut offsets = Vec::new();
+        // Noon UTC mid-month is the same local month everywhere, far from DST changes.
+        for (noon_utc, month) in [(1_768_478_400_u64, "Jan"), (1_784_116_800, "Jul")] {
+            let local = local_time(UNIX_EPOCH + std::time::Duration::from_secs(noon_utc)).unwrap();
+            let since_midnight = u64::try_from(local.tm_hour * 3600 + local.tm_min * 60).unwrap()
+                + u64::try_from(local.tm_sec).unwrap();
+            let offset = (local.tm_mday - 15) * 24 * 60 + local.tm_hour * 60 + local.tm_min - 720;
+            assert!(
+                offset == standard || offset == daylight,
+                "{month}: {offset}"
+            );
+            offsets.push(offset);
+
+            let midnight = noon_utc - since_midnight;
+            for (after, time) in [
+                (0, "12:00 AM"),
+                (9 * 3600 + 5 * 60, "9:05 AM"),
+                (12 * 3600, "12:00 PM"),
+                (15 * 3600 + 41 * 60, "3:41 PM"),
+            ] {
+                let at = UNIX_EPOCH + std::time::Duration::from_secs(midnight + after);
+                assert_eq!(
+                    format_local_time(at).unwrap(),
+                    format!("{month} {}, 2026 at {time}", local.tm_mday)
+                );
+            }
+        }
+        // A zone with daylight saving time has it in only one of the two months.
+        if zone.DaylightDate.wMonth != 0 && standard != daylight {
+            assert_ne!(offsets[0], offsets[1]);
         }
     }
 

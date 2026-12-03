@@ -1342,8 +1342,23 @@ impl FileContent<'_> {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(e) = fs::File::open(&path)
-                .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(modified)))
+            // Windows opens a folder only with backup semantics, and setting its times
+            // needs write-attributes access.
+            #[cfg(windows)]
+            let folder = {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+                };
+                fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&path)
+            };
+            #[cfg(not(windows))]
+            let folder = fs::File::open(&path);
+            if let Err(e) =
+                folder.and_then(|file| file.set_times(fs::FileTimes::new().set_modified(modified)))
             {
                 debug!(
                     "Failed to set ZIP modification time for '{}': {}",
