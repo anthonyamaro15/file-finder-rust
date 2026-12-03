@@ -1,11 +1,7 @@
 //! Key handling for Normal mode: navigation, file operations, view changes and
 //! leaving ff; and for visual mode, which selects a run of items.
 
-use std::{
-    io,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{io, path::Path};
 
 use crossterm::{
     event::{KeyCode, KeyEvent},
@@ -30,7 +26,7 @@ use crate::{
         transfer::{open_folder_picker, start_transfer},
         LoopControl, LoopState,
     },
-    exit::{may_exit, system_opener, write_result_file, Clipboard},
+    exit::{may_exit, open_with_default_app, write_result_file, Clipboard},
     file_reader_content::{FileContent, FileType},
     info::ItemInfo,
     operations::{compress, copy_dir_file_with_progress_cancellable},
@@ -189,19 +185,9 @@ pub fn run_action(
                 ) {
                     return Ok(LoopControl::Continue);
                 }
-                // Spawn without waiting; null stdio keeps opener output off the TUI.
-                match Command::new(system_opener())
-                    .arg(&selected)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(_) => return Ok(LoopControl::Break),
-                    Err(e) => status_bar.show_error(
-                        format!("Failed to open with {}: {}", system_opener(), e),
-                        Some(3),
-                    ),
+                match open_with_default_app(&selected) {
+                    Ok(()) => return Ok(LoopControl::Break),
+                    Err(message) => status_bar.show_error(message, Some(3)),
                 }
             }
         }
