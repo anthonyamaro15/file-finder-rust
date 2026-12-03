@@ -1205,7 +1205,21 @@ impl FileContent<'_> {
             let seconds = unsafe { libc::mktime(&mut local) };
             SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds.try_into().ok()?))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let date = file.last_modified()?;
+            // DOS timestamps have no zone: interpret them as local time, like unzip.
+            // SAFETY: zero is valid for tm.
+            let mut local: libc::tm = unsafe { std::mem::zeroed() };
+            local.tm_year = i32::from(date.year()) - 1900;
+            local.tm_mon = i32::from(date.month()) - 1;
+            local.tm_mday = i32::from(date.day());
+            local.tm_hour = i32::from(date.hour());
+            local.tm_min = i32::from(date.minute());
+            local.tm_sec = i32::from(date.second());
+            crate::utils::format::time_from_local(&local)
+        }
+        #[cfg(not(any(unix, windows)))]
         None
     }
 
@@ -1554,15 +1568,12 @@ mod extraction_tests {
         FileContent::extract_zip_content(path.to_str().unwrap())
     }
 
-    #[cfg(unix)]
     #[test]
     fn zip_preserves_local_dos_mtime() {
         // Winter and summer instants exercise local time and daylight-saving inference.
-        for timestamp in [946_730_096, 962_454_896] {
-            let timestamp: libc::time_t = timestamp;
-            // SAFETY: zero is valid for tm, and both pointers refer to live values.
-            let mut local: libc::tm = unsafe { std::mem::zeroed() };
-            assert!(!unsafe { libc::localtime_r(&timestamp, &mut local) }.is_null());
+        for timestamp in [946_730_096_u64, 962_454_896] {
+            let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(timestamp);
+            let local = crate::utils::format::local_time(modified).unwrap();
             let date = zip::DateTime::from_date_and_time(
                 (local.tm_year + 1900) as u16,
                 (local.tm_mon + 1) as u8,
@@ -1591,7 +1602,7 @@ mod extraction_tests {
                     .unwrap()
                     .modified()
                     .unwrap(),
-                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(timestamp as u64)
+                modified
             );
         }
     }
@@ -1709,6 +1720,18 @@ mod extraction_tests {
             fs::read_to_string(tmp.path().join("archive/good.txt")).unwrap(),
             "good"
         );
+    }
+
+    #[test]
+    fn zip_backslash_entry_names_extract_into_folders() {
+        // Some Windows tools store `\` between folders; the zip crate splits on it everywhere.
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive.zip");
+        write_zip(&archive, &[("docs\\inner.txt", "inner")]);
+        let message = extract(&archive).unwrap();
+        assert!(message.contains("Extracted 1 entries"), "{message}");
+        let docs = tmp.path().join("archive").join("docs");
+        assert_eq!(fs::read_to_string(docs.join("inner.txt")).unwrap(), "inner");
     }
 
     #[test]

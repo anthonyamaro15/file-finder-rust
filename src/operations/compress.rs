@@ -102,6 +102,10 @@ fn write_entries(
             .ok()
             .and_then(Path::to_str)
             .ok_or_else(not_utf8)?;
+        // ZIP separates folders with `/`. Windows names can't contain either slash, while
+        // on Unix a `\` is an ordinary name character and is kept.
+        #[cfg(windows)]
+        let name: &str = &name.replace('\\', "/");
         let metadata = fs::symlink_metadata(path).map_err(|e| path_error("read", path, e))?;
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -118,6 +122,14 @@ fn write_entries(
         } else if file_type.is_symlink() {
             let target = fs::read_link(path).map_err(|e| path_error("read", path, e))?;
             let target = target.to_str().ok_or_else(not_utf8)?;
+            // A relative target is stored with `/` so it resolves wherever the archive is
+            // unpacked; an absolute one only means something on this machine and is kept.
+            #[cfg(windows)]
+            let target: &str = &if Path::new(target).has_root() {
+                target.to_string()
+            } else {
+                target.replace('\\', "/")
+            };
             zip.add_symlink(name, target, options)
                 .map_err(|e| path_error("write", archive, e))?;
         } else if file_type.is_file() {
@@ -469,6 +481,72 @@ mod windows_tests {
                 local.tm_min,
                 local.tm_sec,
             )
+        );
+    }
+
+    #[test]
+    fn folder_round_trips_with_slashes_and_dates_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("Photos");
+        fs::create_dir_all(source.join("docs").join("deep")).unwrap();
+        fs::write(source.join("docs").join("inner.txt"), "inner").unwrap();
+        fs::write(source.join("docs").join("deep").join("b.txt"), "bravo").unwrap();
+        // An odd second, since ZIP times have 2 s resolution.
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_592_224_497);
+        for file in ["inner.txt", "deep\\b.txt"] {
+            OpenOptions::new()
+                .write(true)
+                .open(source.join("docs").join(file))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+
+        let (archive, file) = reserve_archive(&source).unwrap();
+        compress_to_zip(&source, &archive, file, &AtomicBool::new(false)).unwrap();
+        let zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let mut names: Vec<_> = zip.file_names().map(|name| name.unwrap()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Photos/",
+                "Photos/docs/",
+                "Photos/docs/deep/",
+                "Photos/docs/deep/b.txt",
+                "Photos/docs/inner.txt",
+            ]
+        );
+        drop(zip);
+
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::rename(&archive, out.join("Photos.zip")).unwrap();
+        crate::file_reader_content::FileContent::extract_zip_content(
+            &out.join("Photos.zip").to_string_lossy(),
+        )
+        .unwrap();
+        let copy = out.join("Photos").join("Photos");
+        for relative in [
+            "",
+            "docs",
+            "docs\\deep",
+            "docs\\inner.txt",
+            "docs\\deep\\b.txt",
+        ] {
+            let original = fs::metadata(source.join(relative)).unwrap();
+            let restored = fs::metadata(copy.join(relative)).unwrap();
+            assert_eq!(original.is_dir(), restored.is_dir(), "{relative}");
+            let drift = original
+                .modified()
+                .unwrap()
+                .duration_since(restored.modified().unwrap())
+                .unwrap_or_else(|e| e.duration());
+            assert!(drift <= Duration::from_secs(2), "{relative}: {drift:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(copy.join("docs\\deep\\b.txt")).unwrap(),
+            "bravo"
         );
     }
 }
