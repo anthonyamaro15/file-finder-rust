@@ -79,8 +79,6 @@ pub fn local_time(time: SystemTime) -> Option<libc::tm> {
         DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
     };
 
-    // FILETIME counts 100 ns intervals since 1601.
-    const UNIX_EPOCH_INTERVALS: i128 = 116_444_736_000_000_000;
     let intervals = match time.duration_since(UNIX_EPOCH) {
         Ok(after) => UNIX_EPOCH_INTERVALS + (after.as_nanos() / 100) as i128,
         Err(before) => UNIX_EPOCH_INTERVALS - (before.duration().as_nanos() / 100) as i128,
@@ -112,6 +110,60 @@ pub fn local_time(time: SystemTime) -> Option<libc::tm> {
     tm.tm_sec = i32::from(local.wSecond);
     Some(tm)
 }
+
+/// The moment named by the local date and time in `local`, using the zone's daylight
+/// saving rules for that date: the inverse of [`local_time`]. Only the date and time
+/// fields are read. `None` when the system can't convert it.
+#[cfg(windows)]
+pub fn time_from_local(local: &libc::tm) -> Option<SystemTime> {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        GetDynamicTimeZoneInformation, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx,
+        DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+    };
+
+    let field = |value: i32| u16::try_from(value).ok();
+    let local = SYSTEMTIME {
+        wYear: field(local.tm_year + 1900)?,
+        wMonth: field(local.tm_mon + 1)?,
+        wDayOfWeek: 0,
+        wDay: field(local.tm_mday)?,
+        wHour: field(local.tm_hour)?,
+        wMinute: field(local.tm_min)?,
+        wSecond: field(local.tm_sec)?,
+        wMilliseconds: 0,
+    };
+    // SAFETY: zero is valid for these plain structs, and every pointer refers to a live value.
+    let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut file_time: FILETIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        if GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
+            || TzSpecificLocalTimeToSystemTimeEx(&zone, &local, &mut utc) == 0
+            || SystemTimeToFileTime(&utc, &mut file_time) == 0
+        {
+            return None;
+        }
+    }
+    let intervals = (i128::from(file_time.dwHighDateTime) << 32)
+        + i128::from(file_time.dwLowDateTime)
+        - UNIX_EPOCH_INTERVALS;
+    let magnitude = intervals.unsigned_abs();
+    let duration = Duration::new(
+        u64::try_from(magnitude / 10_000_000).ok()?,
+        u32::try_from(magnitude % 10_000_000 * 100).ok()?,
+    );
+    if intervals >= 0 {
+        UNIX_EPOCH.checked_add(duration)
+    } else {
+        UNIX_EPOCH.checked_sub(duration)
+    }
+}
+
+/// FILETIME counts 100 ns intervals since 1601.
+#[cfg(windows)]
+const UNIX_EPOCH_INTERVALS: i128 = 116_444_736_000_000_000;
 
 /// A moment's local calendar date and time, worked out once when an item is read so
 /// that drawing never asks the time zone.
@@ -444,6 +496,28 @@ mod tests {
         if zone.DaylightDate.wMonth != 0 && standard != daylight {
             assert_ne!(offsets[0], offsets[1]);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn time_from_local_inverts_local_time_on_windows() {
+        // Winter and summer instants in any zone, plus one before 1970.
+        for seconds in [1_768_478_401_i64, 1_784_116_803, -315_575_999] {
+            let magnitude = std::time::Duration::from_secs(seconds.unsigned_abs());
+            let at = if seconds >= 0 {
+                UNIX_EPOCH + magnitude
+            } else {
+                UNIX_EPOCH - magnitude
+            };
+            let local = local_time(at).unwrap();
+            assert_eq!(time_from_local(&local), Some(at), "{seconds}");
+        }
+        // SAFETY: zero is valid for tm.
+        let mut impossible: libc::tm = unsafe { std::mem::zeroed() };
+        impossible.tm_year = 126;
+        impossible.tm_mon = 1;
+        impossible.tm_mday = 30;
+        assert_eq!(time_from_local(&impossible), None);
     }
 
     #[test]
