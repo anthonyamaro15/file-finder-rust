@@ -424,9 +424,8 @@ pub fn move_file_or_dir_cancellable(
     match fs::rename(src, &dest) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // If cross-device link error, fall back to copy+delete
-            if e.raw_os_error() == Some(18) {
-                // EXDEV (cross-device link) on Unix
+            // If the destination is on another drive, fall back to copy+delete
+            if crosses_devices(&e) {
                 copy_then_delete(src, &dest, cancel)
             } else {
                 Err(match e.kind() {
@@ -440,6 +439,20 @@ pub fn move_file_or_dir_cancellable(
                 })
             }
         }
+    }
+}
+
+/// Whether a rename failed only because the destination is on another drive:
+/// `EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows.
+fn crosses_devices(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE;
+        error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32)
+    }
+    #[cfg(not(windows))]
+    {
+        error.raw_os_error() == Some(18)
     }
 }
 
@@ -792,6 +805,13 @@ mod tests {
         assert_eq!(fs::read_link(&dest).unwrap(), Path::new("missing"));
         assert_eq!(fs::read_to_string(&src).unwrap(), "keep");
     }
+
+    #[test]
+    fn crosses_devices_recognises_only_exdev() {
+        assert!(crosses_devices(&io::Error::from_raw_os_error(18)));
+        // EACCES
+        assert!(!crosses_devices(&io::Error::from_raw_os_error(13)));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -897,5 +917,18 @@ pub(crate) mod windows_tests {
             assert!(fs::symlink_metadata(&link).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
         }
+    }
+
+    #[test]
+    fn crosses_devices_recognises_only_not_same_device_on_windows() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_SAME_DEVICE};
+        assert!(crosses_devices(&io::Error::from_raw_os_error(
+            ERROR_NOT_SAME_DEVICE as i32
+        )));
+        assert!(!crosses_devices(&io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED as i32
+        )));
+        // 18 is EXDEV on Unix but ERROR_NO_MORE_FILES on Windows.
+        assert!(!crosses_devices(&io::Error::from_raw_os_error(18)));
     }
 }
