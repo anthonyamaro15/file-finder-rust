@@ -1,10 +1,12 @@
 //! Leaving ff: quit confirmation, opening the selection with the system opener or
 //! the editor, and the shell integration's result file.
 
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::{
     io::{self, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc,
 };
 
@@ -112,12 +114,81 @@ pub fn system_clipboard() -> Clipboard {
 }
 
 /// Program that opens a file with the system default application.
+#[cfg(not(windows))]
 pub(crate) fn system_opener() -> &'static str {
     if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     }
+}
+
+/// Open `path` with its default application without waiting for it.
+pub(crate) fn open_with_default_app(path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        shell_open(path).map_err(|e| format!("Failed to open: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        // Null stdio keeps opener output off the TUI.
+        Command::new(system_opener())
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("Failed to open with {}: {}", system_opener(), e))
+    }
+}
+
+/// `text` as a NUL-terminated UTF-16 string for the Windows API.
+#[cfg(windows)]
+fn wide(text: &str) -> io::Result<Vec<u16>> {
+    if text.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    Ok(text.encode_utf16().chain([0]).collect())
+}
+
+/// Open `path` as a double-click in Explorer does: no verb is named, so the file type's
+/// default one runs. The path goes to the shell as a string of its own, so no
+/// command-line quoting is involved.
+#[cfg(windows)]
+fn shell_open(path: &str) -> io::Result<()> {
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+        UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+    };
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let file = wide(path)?;
+    // Shell handlers can be COM objects. If the thread already has COM in another mode
+    // this fails and the existing mode is kept.
+    unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // ff exits right after, so wait for the launch to be handed off; report errors
+        // (such as a file that is gone) to the status bar instead of a dialog. A file
+        // type with no app still gets Windows' own "open with" picker.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: file.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Write the selected path to the shell integration's result file.
@@ -135,7 +206,16 @@ fn launch_editor(editor: &str, file: &str) -> Result<(), String> {
     if !Path::new(file).exists() {
         return Err(format!("'{}' no longer exists", file));
     }
-    let status = Command::new(editor)
+    #[cfg(windows)]
+    let program = find_on_path(
+        editor,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+    )
+    .unwrap_or_else(|| editor.into());
+    #[cfg(not(windows))]
+    let program = editor;
+    let status = Command::new(program)
         .arg(file)
         .status()
         .map_err(|e| format!("failed to launch '{}': {}", editor, e))?;
@@ -145,6 +225,40 @@ fn launch_editor(editor: &str, file: &str) -> Result<(), String> {
     }
     debug!("Opened {} with {}", file, editor);
     Ok(())
+}
+
+/// Where a shell would find the program `name` on `path`. Windows' process launch only
+/// looks for `name.exe`, but editors such as VS Code put a `code.cmd` on PATH; std runs
+/// a `.cmd` or `.bat` through cmd.exe and escapes its arguments. Only the extensions it
+/// can run are tried, in PATHEXT's order; `None` for a name with a directory or an
+/// extension, or when nothing matches.
+#[cfg(windows)]
+fn find_on_path(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    if name.contains(['/', '\\', ':']) || Path::new(name).extension().is_some() {
+        return None;
+    }
+    let pathext = pathext
+        .and_then(|exts| exts.to_str())
+        .filter(|exts| !exts.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let extensions: Vec<String> = pathext
+        .split(';')
+        .map(|ext| ext.trim().to_ascii_lowercase())
+        .filter(|ext| RUNNABLE.contains(&ext.as_str()))
+        .collect();
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            extensions
+                .iter()
+                .map(|ext| dir.join(format!("{name}{ext}")))
+                .find(|candidate| candidate.is_file())
+        })
 }
 
 /// Open the selection in the configured editor, or copy its path to the clipboard and
@@ -160,7 +274,7 @@ pub fn handle_file_selection(file: &str, ide: Option<String>) -> Result<(), Stri
         .then(crate::shell_setup::ShellConfig::current)
         .flatten()
         .map(|shell| (shell.source_command(), shell.has_integration()));
-    if copy_with_clipboard_tool(file) {
+    if copy_to_system_clipboard(file) {
         let shown = crate::utils::format::replace_home_with_tilde(file);
         let copied = format!("ff: copied {shown} to the clipboard");
         eprintln!("{}", with_setup_hint(copied, setup));
@@ -175,6 +289,7 @@ pub fn handle_file_selection(file: &str, ide: Option<String>) -> Result<(), Stri
 
 /// Clipboard tools in the shell integration's order; each is a separate process, so the
 /// copy outlives ff (an X11 clipboard owned by ff itself would be gone).
+#[cfg(not(windows))]
 const CLIPBOARD_TOOLS: [&[&str]; 3] = [
     &["pbcopy"],
     &["wl-copy"],
@@ -182,11 +297,34 @@ const CLIPBOARD_TOOLS: [&[&str]; 3] = [
 ];
 
 /// Pipe `text` to the first clipboard tool that takes it.
-fn copy_with_clipboard_tool(text: &str) -> bool {
+#[cfg(not(windows))]
+fn copy_to_system_clipboard(text: &str) -> bool {
     copy_with(&CLIPBOARD_TOOLS, text)
 }
 
+/// Windows keeps clipboard text after ff exits, so ff sets it itself.
+#[cfg(windows)]
+fn copy_to_system_clipboard(text: &str) -> bool {
+    copy_with_clipboard(system_clipboard(), text)
+}
+
+/// Put `text` on `clipboard`; false (and a log line) when it refuses.
+#[cfg(windows)]
+fn copy_with_clipboard(mut clipboard: Clipboard, text: &str) -> bool {
+    match clipboard(text) {
+        Ok(()) => {
+            debug!("Copied path to clipboard: {}", text);
+            true
+        }
+        Err(error) => {
+            warn!("Could not copy the path to the clipboard: {error}");
+            false
+        }
+    }
+}
+
 /// Pipe `text` to the first of `tools` that runs and exits successfully.
+#[cfg(not(windows))]
 fn copy_with(tools: &[&[&str]], text: &str) -> bool {
     tools.iter().any(|tool| {
         let mut command = Command::new(tool[0]);
@@ -406,6 +544,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn system_opener_matches_platform() {
         #[cfg(target_os = "macos")]
@@ -484,6 +623,114 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "~/Año/app");
         assert!(!copy_with(&[&["ff-no-such-tool-xyz"], &["false"]], "x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wide_keeps_every_character_of_the_path() {
+        let path = r"C:\Users\Zoë\a & b ^ 100% (x) !, 日本 😀.txt";
+        let encoded = wide(path).unwrap();
+        assert_eq!(encoded.last(), Some(&0));
+        assert_eq!(encoded.iter().filter(|&&unit| unit == 0).count(), 1);
+        assert_eq!(
+            String::from_utf16(&encoded[..encoded.len() - 1]).unwrap(),
+            path
+        );
+        let error = wide("a\0b").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_open_reports_a_missing_file() {
+        // Nothing to open, so this only checks the call and its error path.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.txt");
+
+        let error = open_with_default_app(missing.to_str().unwrap()).unwrap_err();
+
+        assert!(error.starts_with("Failed to open: "), "{error}");
+        assert!(error.contains("os error 2"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_with_clipboard_reports_whether_the_clipboard_took_it() {
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let sink = taken.clone();
+        let fake: Clipboard = Box::new(move |text| {
+            *sink.borrow_mut() = text.to_owned();
+            Ok(())
+        });
+        assert!(copy_with_clipboard(fake, r"C:\Users\Zoë\Año"));
+        assert_eq!(*taken.borrow(), r"C:\Users\Zoë\Año");
+
+        let busy: Clipboard = Box::new(|_| Err("clipboard is busy".into()));
+        assert!(!copy_with_clipboard(busy, "x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_on_path_finds_cmd_launchers_in_path_and_pathext_order() {
+        use std::ffi::OsString;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        // VS Code's bin folder: a shell script for Git Bash and the `.cmd` launcher.
+        std::fs::write(first.path().join("code"), "").unwrap();
+        std::fs::write(first.path().join("code.cmd"), "").unwrap();
+        std::fs::write(second.path().join("code.exe"), "").unwrap();
+        std::fs::write(second.path().join("zed.exe"), "").unwrap();
+        std::fs::write(second.path().join("nvim.ps1"), "").unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let find = |name, pathext: Option<&str>| {
+            find_on_path(name, Some(&path), pathext.map(OsString::from).as_deref())
+        };
+
+        // The first folder on PATH wins, whatever the extension.
+        assert_eq!(find("code", None), Some(first.path().join("code.cmd")));
+        assert_eq!(find("zed", Some("")), Some(second.path().join("zed.exe")));
+        // Within a folder PATHEXT's order decides.
+        std::fs::write(first.path().join("code.exe"), "").unwrap();
+        assert_eq!(
+            find("code", Some(".CMD;.EXE")),
+            Some(first.path().join("code.cmd"))
+        );
+        assert_eq!(
+            find("code", Some(".exe;.cmd")),
+            Some(first.path().join("code.exe"))
+        );
+        // Extensions std can't start are skipped, as are names with a folder or extension.
+        assert_eq!(find("nvim", Some(".PS1;.EXE")), None);
+        assert_eq!(find("code.cmd", None), None);
+        assert_eq!(find(r".\code", None), None);
+        assert_eq!(find_on_path("code", None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_editor_passes_awkward_paths_to_a_cmd_launcher_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        // Creates "<its first argument>.seen", so a mangled argument makes the wrong file.
+        let launcher = dir.path().join("fake editor.cmd");
+        std::fs::write(&launcher, "@echo off\r\ntype nul > \"%~1.seen\"\r\n").unwrap();
+        let file = dir.path().join("a & b ^ 100% (x) !, Año.txt");
+        std::fs::write(&file, "").unwrap();
+
+        launch_editor(launcher.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "a & b ^ 100% (x) !, Año.txt",
+                "a & b ^ 100% (x) !, Año.txt.seen",
+                "fake editor.cmd"
+            ]
+        );
     }
 
     #[test]
