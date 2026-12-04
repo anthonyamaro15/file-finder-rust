@@ -53,7 +53,7 @@ pub fn render_header(
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
         let icon = icons.get_colored_for_path(item, info.is_dir(), theme);
-        let icon_style = if name.starts_with('.') {
+        let icon_style = if info.is_dim(&name) {
             theme.dotfile
         } else {
             Style::default().fg(icon.color)

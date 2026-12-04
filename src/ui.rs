@@ -493,7 +493,7 @@ impl<'a> Rows<'a> {
             (false, _) if selected => (Span::styled("┃", visual), Some(theme.visual_bg)),
             (false, _) => (Span::raw(" "), None),
         };
-        let (icon_style, name_style) = if name.starts_with('.') {
+        let (icon_style, name_style) = if info.is_dim(name) {
             (theme.dotfile, theme.dotfile)
         } else {
             (Style::default().fg(icon.color), Style::default())

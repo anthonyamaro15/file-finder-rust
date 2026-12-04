@@ -658,11 +658,29 @@ fn hidden_folders(folder: &Path) -> usize {
         entries
             .flatten()
             .filter(|entry| {
-                entry.file_name().to_string_lossy().starts_with('.')
+                (entry.file_name().to_string_lossy().starts_with('.')
+                    || has_hidden_attribute(entry))
                     && entry.file_type().is_ok_and(|kind| kind.is_dir())
             })
             .count()
     })
+}
+
+/// Whether the entry itself, not what a link points at, has Windows' Hidden
+/// attribute, which the index walk skips as it does dot names.
+#[cfg(windows)]
+fn has_hidden_attribute(entry: &fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    entry
+        .metadata()
+        .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+}
+
+/// Only Windows has a Hidden attribute.
+#[cfg(not(windows))]
+fn has_hidden_attribute(_entry: &fs::DirEntry) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1234,5 +1252,26 @@ mod tests {
         );
         assert_eq!(manager.off_holder(r"C:\h\media"), None);
         assert_eq!(manager.off_holder(r"C:\h\mediaX"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_folders_counts_the_hidden_attribute_on_windows() {
+        use crate::utils::files::tests::set_attributes;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["plain", ".dot", "AppData"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join("hidden.txt"), "").unwrap();
+        set_attributes(
+            &dir.path().join("AppData"),
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN,
+        );
+        set_attributes(&dir.path().join("hidden.txt"), FILE_ATTRIBUTE_HIDDEN);
+
+        assert_eq!(hidden_folders(dir.path()), 2);
     }
 }

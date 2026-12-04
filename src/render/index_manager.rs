@@ -540,7 +540,8 @@ fn totals(manager: &IndexManager, after: usize, unknown: bool) -> String {
 /// What the index never holds here, for the footer line.
 fn never_indexed(manager: &IndexManager) -> String {
     let mut parts = Vec::new();
-    if manager.at_home {
+    // Windows has no ~/Library to leave out.
+    if manager.at_home && cfg!(not(windows)) {
         parts.push("Library".to_string());
     }
     if manager.hidden_here > 0 {

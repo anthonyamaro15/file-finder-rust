@@ -51,6 +51,28 @@ pub struct EntryInfo {
     pub created: Option<SystemTime>,
     /// Permission bits.
     pub mode: u32,
+    /// Windows: the item itself, not what a link points at, has the Hidden attribute.
+    /// Always false elsewhere.
+    pub hidden_attribute: bool,
+    /// Windows: the item itself has the Hidden and System attributes, what Explorer
+    /// calls a protected operating system file. Always false elsewhere.
+    pub system_hidden: bool,
+}
+
+/// The item's own Hidden attribute, and whether it has System as well.
+#[cfg(windows)]
+fn hidden_attributes(metadata: &fs::Metadata) -> (bool, bool) {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    let attributes = metadata.file_attributes();
+    let hidden = attributes & FILE_ATTRIBUTE_HIDDEN != 0;
+    (hidden, hidden && attributes & FILE_ATTRIBUTE_SYSTEM != 0)
+}
+
+/// Only Windows has a Hidden attribute.
+#[cfg(not(windows))]
+fn hidden_attributes(_metadata: &fs::Metadata) -> (bool, bool) {
+    (false, false)
 }
 
 impl EntryInfo {
@@ -60,6 +82,7 @@ impl EntryInfo {
             return Self::default();
         };
         let is_symlink = metadata.file_type().is_symlink();
+        let (hidden_attribute, system_hidden) = hidden_attributes(&metadata);
         let metadata = if is_symlink {
             fs::metadata(path)
         } else {
@@ -68,6 +91,8 @@ impl EntryInfo {
         let Ok(metadata) = metadata else {
             return Self {
                 is_symlink,
+                hidden_attribute,
+                system_hidden,
                 ..Self::default()
             };
         };
@@ -95,6 +120,8 @@ impl EntryInfo {
             modified_local: modified.and_then(local_stamp),
             created: metadata.created().ok(),
             mode,
+            hidden_attribute,
+            system_hidden,
         }
     }
 
@@ -106,13 +133,24 @@ impl EntryInfo {
         self.kind == Some(EntryKind::File)
     }
 
-    /// Whether `.` hides the item at `path`: a dotfile. Folders always show.
+    /// Whether `.` hides the item at `path`: a dotfile, or a file with Windows' Hidden
+    /// attribute. Folders show, unless Windows marks them Hidden and System: dead ends
+    /// such as `My Documents`.
     pub fn is_hidden(&self, path: &Path) -> bool {
-        !self.is_dir()
-            && path
+        if self.is_dir() {
+            return self.system_hidden;
+        }
+        self.hidden_attribute
+            || path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with('.'))
+    }
+
+    /// Whether the item called `name` is drawn dim: a dot name, or anything with
+    /// Windows' Hidden attribute, folders too.
+    pub fn is_dim(&self, name: &str) -> bool {
+        self.hidden_attribute || name.starts_with('.')
     }
 
     /// A file's size; 0 for anything else.
@@ -234,7 +272,8 @@ pub fn convert_file_path_to_string(
     sort_by: SortBy,
     sort_type: SortType,
 ) -> Listing {
-    // Folders always show, files unless hidden, anything else never.
+    // Folders and files show unless hidden (a folder only on Windows), anything else
+    // never.
     let entries: Vec<(PathBuf, EntryInfo)> = entries
         .into_par_iter()
         .map(|path| {
@@ -242,8 +281,7 @@ pub fn convert_file_path_to_string(
             (path, info)
         })
         .filter(|(path, info)| match info.kind {
-            Some(EntryKind::Folder) => true,
-            Some(EntryKind::File) => show_hidden || !info.is_hidden(path),
+            Some(EntryKind::Folder | EntryKind::File) => show_hidden || !info.is_hidden(path),
             _ => false,
         })
         .collect();
@@ -428,6 +466,83 @@ pub(crate) mod tests {
         assert!(link.is_symlink && link.is_dir());
         let dangling = EntryInfo::read(&dir.path().join("dangling"));
         assert!(dangling.is_symlink && dangling.kind.is_none());
+    }
+
+    /// Give `path` exactly `attributes`, e.g. `FILE_ATTRIBUTE_HIDDEN`.
+    #[cfg(windows)]
+    pub(crate) fn set_attributes(path: &Path, attributes: u32) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), attributes) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_and_system_attributes_hide_items_on_windows() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["plain.txt", "hidden.txt", ".dot.txt"] {
+            fs::write(path(name), name).unwrap();
+        }
+        for name in ["plain", "AppData", "Cookies", ".dot"] {
+            fs::create_dir(path(name)).unwrap();
+        }
+        set_attributes(&path("hidden.txt"), FILE_ATTRIBUTE_HIDDEN);
+        set_attributes(
+            &path("AppData"),
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN,
+        );
+        set_attributes(
+            &path("Cookies"),
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+        );
+        let names = |show_hidden| -> Vec<String> {
+            let start = dir.path().to_string_lossy().into_owned();
+            read_listing(start, show_hidden, SortBy::Name, &SortType::ASC)
+                .unwrap()
+                .files
+                .iter()
+                .map(|file| {
+                    Path::new(file)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into()
+                })
+                .collect()
+        };
+
+        assert_eq!(names(false), [".dot", "AppData", "plain", "plain.txt"]);
+        assert_eq!(
+            names(true),
+            [
+                ".dot",
+                ".dot.txt",
+                "AppData",
+                "Cookies",
+                "hidden.txt",
+                "plain",
+                "plain.txt"
+            ]
+        );
+
+        // Hidden items are dim, folders too; Hidden and System also counts as Hidden.
+        let dim = |name: &str| EntryInfo::read(&path(name)).is_dim(name);
+        for name in ["hidden.txt", "AppData", "Cookies", ".dot", ".dot.txt"] {
+            assert!(dim(name), "{name}");
+        }
+        for name in ["plain", "plain.txt"] {
+            assert!(!dim(name), "{name}");
+        }
     }
 
     #[test]

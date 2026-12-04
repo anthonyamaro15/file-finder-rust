@@ -168,9 +168,16 @@ fn now_secs() -> u64 {
 /// `~/Library`: about 100k folders of macOS app data. Only the home folder's is
 /// skipped; other folders named Library are indexed. Resolved, as the root the index
 /// walks is.
+#[cfg(not(windows))]
 fn home_library() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     Some(canonicalize(&home).unwrap_or(home).join("Library"))
+}
+
+/// Windows has no `~/Library`, so no folder named Library is skipped.
+#[cfg(windows)]
+fn home_library() -> Option<PathBuf> {
+    None
 }
 
 /// Walker with the rules every index build uses: hidden and gitignored entries,
@@ -1087,6 +1094,31 @@ mod tests {
         });
         assert_eq!(from_parent[0], "");
         assert_eq!(from_parent[1..], expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walks_skip_folders_with_the_hidden_attribute_on_windows() {
+        use crate::utils::files::tests::set_attributes;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        };
+        let dir = tempdir().unwrap();
+        for path in [r"plain\inner", r"AppData\Local"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        set_attributes(
+            &dir.path().join("AppData"),
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN,
+        );
+
+        let walker = index_walker(dir.path(), &IndexRules::default(), |_| true);
+        let mut dirs: Vec<String> = walk_directories(&walker)
+            .iter()
+            .map(|found| slashed(below(found, dir.path().to_str().unwrap()).unwrap()))
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs, ["/plain", "/plain/inner"]);
     }
 
     #[test]
