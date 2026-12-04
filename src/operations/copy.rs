@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use walkdir::{DirEntry, WalkDir};
 
+use crate::operations::file_ops::remove_link_or_file;
+
 /// Progress message for copy operations.
 #[derive(Debug, Clone)]
 pub enum CopyMessage {
@@ -45,21 +47,153 @@ fn copy_symlink(src: &Path, dest: &Path) -> anyhow::Result<()> {
             )
         })?;
     }
-    #[cfg(not(unix))]
-    {
-        // On non-unix, best-effort: fall back to copying the target contents
-        if target.is_file() {
-            fast_copy_file(&target, dest).map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to copy symlink target '{}' -> '{}': {}",
-                    target.display(),
-                    dest.display(),
-                    e
-                )
-            })?;
-        }
-    }
+    #[cfg(windows)]
+    copy_windows_link(src, &target, dest)?;
+    #[cfg(not(any(unix, windows)))]
+    let _ = (target, dest);
     Ok(())
+}
+
+/// Recreate a Windows link as the same kind: a junction from the source's own
+/// reparse data, a symlink with the same target text. A dangling link's kind comes
+/// from its own directory attribute, since there is no target to look at.
+#[cfg(windows)]
+fn copy_windows_link(src: &Path, target: &Path, dest: &Path) -> anyhow::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file, MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    let data = read_reparse_data(src)
+        .map_err(|e| anyhow::anyhow!("Failed to read link '{}': {}", src.display(), e))?;
+    if data
+        .get(..4)
+        .map(|tag| u32::from_le_bytes(tag.try_into().unwrap()))
+        == Some(IO_REPARSE_TAG_MOUNT_POINT)
+    {
+        return create_junction(dest, &data).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create junction '{}' -> '{}' : {}",
+                dest.display(),
+                target.display(),
+                e
+            )
+        });
+    }
+    let attributes = fs::symlink_metadata(src)
+        .map_err(|e| anyhow::anyhow!("Failed to read link '{}': {}", src.display(), e))?
+        .file_attributes();
+    let created = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        symlink_dir(target, dest)
+    } else {
+        symlink_file(target, dest)
+    };
+    created.map_err(|e| symlink_creation_error(src, dest, target, e))
+}
+
+/// Windows refuses symlinks to accounts without the privilege, which Developer Mode
+/// grants; say so instead of a bare "privilege not held".
+#[cfg(windows)]
+fn symlink_creation_error(
+    src: &Path,
+    dest: &Path,
+    target: &Path,
+    error: io::Error,
+) -> anyhow::Error {
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+        anyhow::anyhow!(
+            "Could not copy the link '{}': Windows only lets this account create symbolic links when Developer Mode is on",
+            src.file_name().unwrap_or(src.as_os_str()).to_string_lossy()
+        )
+    } else {
+        anyhow::anyhow!(
+            "Failed to create symlink '{}' -> '{}' : {}",
+            dest.display(),
+            target.display(),
+            error
+        )
+    }
+}
+
+/// A link's raw reparse data, without following it: the tag comes first, and a
+/// junction's data can be written to a new folder as it is.
+#[cfg(windows)]
+fn read_reparse_data(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    };
+    use windows_sys::Win32::System::{Ioctl::FSCTL_GET_REPARSE_POINT, IO::DeviceIoControl};
+
+    let link = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut data = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+    let mut returned = 0;
+    // SAFETY: the handle stays open for the call, and the output buffer is
+    // `data.len()` writable bytes.
+    let ok = unsafe {
+        DeviceIoControl(
+            link.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    data.truncate(returned as usize);
+    Ok(data)
+}
+
+/// Create a junction at `dest` from another junction's reparse data. Junctions need
+/// no privilege, but std has no API for them. The folder is removed on failure.
+#[cfg(windows)]
+fn create_junction(dest: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_REPARSE_POINT, IO::DeviceIoControl};
+
+    fs::create_dir(dest)?;
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dest)
+        .and_then(|folder| {
+            let mut returned = 0;
+            // SAFETY: the handle stays open for the call, and the input buffer is
+            // `data.len()` readable bytes.
+            let ok = unsafe {
+                DeviceIoControl(
+                    folder.as_raw_handle(),
+                    FSCTL_SET_REPARSE_POINT,
+                    data.as_ptr().cast(),
+                    data.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    if result.is_err() {
+        let _ = fs::remove_dir(dest);
+    }
+    result
 }
 
 /// Split walked entries into copyable ones and special files (sockets, FIFOs,
@@ -131,7 +265,7 @@ pub(crate) fn remove_partial_copy(dest: &Path, error: anyhow::Error) -> anyhow::
             make_directories_writable(dest);
             fs::remove_dir_all(dest)
         }
-        Ok(_) => fs::remove_file(dest),
+        Ok(_) => remove_link_or_file(dest),
         Err(e) if e.kind() == ErrorKind::NotFound => return error,
         Err(e) => Err(e),
     };
@@ -1542,5 +1676,190 @@ mod tests {
         assert_eq!(destination.unwrap_err(), ErrorKind::NotFound);
         assert_eq!(outside_mode.unwrap(), 0o555);
         assert_eq!(outside_content.unwrap(), "keep");
+    }
+
+    /// `path` without short names such as `RUNNER~1`, so that a link's target reads
+    /// back as it was written whichever spelling Windows stores.
+    #[cfg(windows)]
+    fn long_path(path: &Path) -> std::path::PathBuf {
+        crate::utils::paths::canonicalize(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn reparse_tag(path: &Path) -> u32 {
+        let data = read_reparse_data(path).unwrap();
+        u32::from_le_bytes(data[..4].try_into().unwrap())
+    }
+
+    #[cfg(windows)]
+    fn copy_both_ways(src: &Path, dst: &Path, asynchronous: bool) {
+        if asynchronous {
+            drain_until_complete(copy_dir_file_with_progress(src, dst)).unwrap();
+        } else {
+            copy_dir_file_helper(src, dst).unwrap();
+        }
+    }
+
+    /// The copy is a junction to the same folder, not a copy of that folder.
+    #[cfg(windows)]
+    fn assert_same_junction(copy: &Path, source: &Path, target: &Path) {
+        use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+        assert!(fs::symlink_metadata(copy).unwrap().is_symlink());
+        assert_eq!(reparse_tag(copy), IO_REPARSE_TAG_MOUNT_POINT);
+        assert_eq!(fs::read_link(copy).unwrap(), target);
+        assert_eq!(fs::read_link(copy).unwrap(), fs::read_link(source).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_folder_with_junction_on_windows() {
+        use crate::operations::file_ops::windows_tests::make_junction;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = long_path(tmp.path());
+        let outside = root.join("outside");
+        let src = root.join("source");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        fs::write(src.join("real.txt"), "data").unwrap();
+        make_junction(&src.join("junction"), &outside);
+        // std strips the junction's `\??\` prefix.
+        assert_eq!(fs::read_link(src.join("junction")).unwrap(), outside);
+
+        for asynchronous in [false, true] {
+            let dst = root.join(if asynchronous { "async" } else { "sync" });
+            copy_both_ways(&src, &dst, asynchronous);
+            assert_same_junction(&dst.join("junction"), &src.join("junction"), &outside);
+            assert_eq!(fs::read_to_string(dst.join("real.txt")).unwrap(), "data");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+        }
+        assert_same_junction(&src.join("junction"), &src.join("junction"), &outside);
+        assert_eq!(fs::read_to_string(src.join("real.txt")).unwrap(), "data");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_junction_source_item_on_windows() {
+        use crate::operations::file_ops::windows_tests::make_junction;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = long_path(tmp.path());
+        let outside = root.join("outside");
+        let gone = root.join("gone");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&gone).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let src = root.join("junction");
+        let dangling = root.join("dangling");
+        make_junction(&src, &outside);
+        make_junction(&dangling, &gone);
+        fs::remove_dir(&gone).unwrap();
+
+        for asynchronous in [false, true] {
+            for (source, target) in [(&src, &outside), (&dangling, &gone)] {
+                let dst = root.join("copy");
+                copy_both_ways(source, &dst, asynchronous);
+                assert_same_junction(&dst, source, target);
+                fs::remove_dir(&dst).unwrap();
+            }
+        }
+        assert_same_junction(&src, &src, &outside);
+        assert!(!gone.exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_symlinks_on_windows() {
+        use std::os::windows::fs::{symlink_dir, symlink_file, MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_SYMLINK;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = long_path(tmp.path());
+        let outside = root.join("outside");
+        let src = root.join("source");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        fs::write(src.join("real.txt"), "data").unwrap();
+        let links = [
+            ("file", Path::new("real.txt").to_path_buf(), false),
+            ("relative_dir", Path::new(r"..\outside").to_path_buf(), true),
+            ("absolute_dir", outside.clone(), true),
+            (
+                "dangling_file",
+                Path::new("missing.txt").to_path_buf(),
+                false,
+            ),
+            ("dangling_dir", Path::new("missing").to_path_buf(), true),
+        ];
+        for (name, target, is_dir) in &links {
+            let link = src.join(name);
+            let created = if *is_dir {
+                symlink_dir(target, &link)
+            } else {
+                symlink_file(target, &link)
+            };
+            if let Err(e) = created {
+                if e.raw_os_error() == Some(1314) {
+                    eprintln!("Skipping: this account cannot create symbolic links");
+                    return;
+                }
+                panic!("{e}");
+            }
+        }
+
+        for asynchronous in [false, true] {
+            let dst = root.join(if asynchronous { "async" } else { "sync" });
+            copy_both_ways(&src, &dst, asynchronous);
+            for (name, target, is_dir) in &links {
+                let copy = dst.join(name);
+                let metadata = fs::symlink_metadata(&copy).unwrap();
+                assert!(metadata.is_symlink(), "{name}");
+                assert_eq!(reparse_tag(&copy), IO_REPARSE_TAG_SYMLINK, "{name}");
+                assert_eq!(
+                    metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0,
+                    *is_dir,
+                    "{name}"
+                );
+                assert_eq!(&fs::read_link(&copy).unwrap(), target, "{name}");
+            }
+            assert_eq!(fs::read_to_string(dst.join("real.txt")).unwrap(), "data");
+        }
+        for (name, target, _) in &links {
+            assert_eq!(&fs::read_link(src.join(name)).unwrap(), target);
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlink_privilege_error_names_developer_mode_on_windows() {
+        let (src, dest, target) = (
+            Path::new(r"C:\from\link"),
+            Path::new(r"C:\to\link"),
+            Path::new("real.txt"),
+        );
+        let refused = symlink_creation_error(src, dest, target, io::Error::from_raw_os_error(1314));
+        assert_eq!(
+            refused.to_string(),
+            "Could not copy the link 'link': Windows only lets this account create symbolic links when Developer Mode is on"
+        );
+        let other = symlink_creation_error(src, dest, target, io::Error::from_raw_os_error(5));
+        assert!(
+            other
+                .to_string()
+                .starts_with(r"Failed to create symlink 'C:\to\link' -> 'real.txt' : "),
+            "{other}"
+        );
     }
 }

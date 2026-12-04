@@ -31,6 +31,22 @@ pub enum DeleteMessage {
     Error(String),
 }
 
+/// Remove anything but a real directory. Windows removes a directory link (a
+/// directory symlink or junction) only with `remove_dir`, which leaves the target alone.
+pub(crate) fn remove_link_or_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        if fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_symlink() && metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+        }) {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 /// Delete a file at the specified path.
 pub fn delete_file(file_path: &str) -> FileOperationResult<()> {
     let path = Path::new(file_path);
@@ -42,7 +58,7 @@ pub fn delete_file(file_path: &str) -> FileOperationResult<()> {
     }
 
     // Attempt to delete the file
-    fs::remove_file(path).map_err(|e| match e.kind() {
+    remove_link_or_file(path).map_err(|e| match e.kind() {
         io::ErrorKind::PermissionDenied => {
             FileOperationError::permission_denied(path, "Cannot delete file - check permissions")
         }
@@ -141,7 +157,7 @@ pub fn delete_with_progress(file_path: &str) -> mpsc::Receiver<DeleteMessage> {
                 current_file: file_name.clone(),
             });
 
-            match fs::remove_file(src) {
+            match remove_link_or_file(src) {
                 Ok(()) => {
                     let _ = tx.send(DeleteMessage::Completed {
                         success: true,
@@ -200,7 +216,7 @@ pub fn delete_with_progress(file_path: &str) -> mpsc::Receiver<DeleteMessage> {
                 let result = if entry.file_type().is_dir() {
                     fs::remove_dir(entry_path)
                 } else {
-                    fs::remove_file(entry_path)
+                    remove_link_or_file(entry_path)
                 };
 
                 match result {
@@ -775,5 +791,111 @@ mod tests {
         assert!(move_file_or_dir(src.to_str().unwrap(), dest_dir.to_str().unwrap()).is_err());
         assert_eq!(fs::read_link(&dest).unwrap(), Path::new("missing"));
         assert_eq!(fs::read_to_string(&src).unwrap(), "keep");
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Junctions need no privilege; `mklink /J` makes them the way users do.
+    pub(crate) fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
+    fn wait_for_delete(path: &Path) {
+        let receiver = delete_with_progress(path.to_str().unwrap());
+        loop {
+            match receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            {
+                DeleteMessage::Completed { success, message } => {
+                    assert!(success, "{}", message);
+                    break;
+                }
+                DeleteMessage::Error(message) => panic!("{}", message),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_a_junction_keeps_its_target_on_windows() {
+        let target = tempdir().unwrap();
+        let links = tempdir().unwrap();
+        let file = target.path().join("keep.txt");
+        fs::write(&file, "keep").unwrap();
+        let link = links.path().join("junction");
+
+        for delete in [handle_delete_based_on_type, delete_file, delete_dir] {
+            make_junction(&link, target.path());
+            delete(link.to_str().unwrap()).unwrap();
+            assert!(fs::symlink_metadata(&link).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        }
+
+        make_junction(&link, target.path());
+        wait_for_delete(&link);
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[test]
+    fn deleting_a_folder_with_a_junction_keeps_its_target_on_windows() {
+        let outside = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        let file = outside.path().join("keep.txt");
+        fs::write(&file, "keep").unwrap();
+
+        for name in ["async", "sync"] {
+            let directory = parent.path().join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::write(directory.join("delete.txt"), "delete").unwrap();
+            make_junction(&directory.join("junction"), outside.path());
+            if name == "async" {
+                wait_for_delete(&directory);
+            } else {
+                handle_delete_based_on_type(directory.to_str().unwrap()).unwrap();
+            }
+            assert!(fs::symlink_metadata(&directory).is_err());
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        }
+    }
+
+    #[test]
+    fn deleting_a_directory_symlink_keeps_its_target_on_windows() {
+        let target = tempdir().unwrap();
+        let links = tempdir().unwrap();
+        let file = target.path().join("keep.txt");
+        fs::write(&file, "keep").unwrap();
+        let link = links.path().join("link");
+
+        for asynchronous in [false, true] {
+            if let Err(e) = std::os::windows::fs::symlink_dir(target.path(), &link) {
+                if e.raw_os_error() == Some(1314) {
+                    eprintln!("Skipping: this account cannot create symbolic links");
+                    return;
+                }
+                panic!("{e}");
+            }
+            if asynchronous {
+                wait_for_delete(&link);
+            } else {
+                handle_delete_based_on_type(link.to_str().unwrap()).unwrap();
+            }
+            assert!(fs::symlink_metadata(&link).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        }
     }
 }

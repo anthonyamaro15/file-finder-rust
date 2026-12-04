@@ -70,9 +70,10 @@ trash = { version = "=5.2.3", default-features = false, features = ["chrono"] }
 trash = { version = "=5.2.3", default-features = false, features = ["coinit_apartmentthreaded"] }
 # Local time with the time zone's rules for each year, and opening folders to set
 # their times, and opening files with their default app (ShellExecuteExW, whose
-# struct needs the registry types, and COM set up first). Already in the tree through
+# struct needs the registry types, and COM set up first), and reading and writing a
+# junction's reparse data to copy it (DeviceIoControl). Already in the tree through
 # other dependencies.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Time", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Time", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tempfile = "3.8"
