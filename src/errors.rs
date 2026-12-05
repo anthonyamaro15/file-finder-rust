@@ -295,7 +295,9 @@ pub mod validation {
                 FileOperationError::permission_denied(path, "Cannot read file metadata")
             })?;
 
-            if metadata.permissions().readonly() {
+            // Windows doesn't protect a folder with the read-only attribute (Explorer
+            // sets it on customized ones), so only a read-only file is refused there.
+            if metadata.permissions().readonly() && !(cfg!(windows) && metadata.is_dir()) {
                 return Err(FileOperationError::permission_denied(
                     path,
                     "File is read-only",
