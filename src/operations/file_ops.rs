@@ -47,6 +47,34 @@ pub(crate) fn remove_link_or_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Remove an empty real directory. Windows refuses a folder with the read-only
+/// attribute, which doesn't protect folders (Explorer sets it on customized ones),
+/// so clear it and try once more, putting it back if that fails too.
+fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    let error = match fs::remove_dir(path) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    #[cfg(windows)]
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            let original = metadata.permissions();
+            if metadata.is_dir() && !metadata.is_symlink() && original.readonly() {
+                let mut writable = original.clone();
+                // The lint warns about Unix modes; this only clears the attribute.
+                #[allow(clippy::permissions_set_readonly_false)]
+                writable.set_readonly(false);
+                if fs::set_permissions(path, writable).is_ok() {
+                    return fs::remove_dir(path).inspect_err(|_| {
+                        let _ = fs::set_permissions(path, original);
+                    });
+                }
+            }
+        }
+    }
+    Err(error)
+}
+
 /// Delete a file at the specified path.
 pub fn delete_file(file_path: &str) -> FileOperationResult<()> {
     let path = Path::new(file_path);
@@ -214,7 +242,7 @@ pub fn delete_with_progress(file_path: &str) -> mpsc::Receiver<DeleteMessage> {
                     .to_string();
 
                 let result = if entry.file_type().is_dir() {
-                    fs::remove_dir(entry_path)
+                    remove_empty_dir(entry_path)
                 } else {
                     remove_link_or_file(entry_path)
                 };
@@ -917,6 +945,93 @@ pub(crate) mod windows_tests {
             assert!(fs::symlink_metadata(&link).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
         }
+    }
+
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(readonly);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// A read-only folder holding a file, at `parent/name`.
+    fn make_readonly_folder(parent: &Path, name: &str) -> PathBuf {
+        let folder = parent.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), "delete").unwrap();
+        set_readonly(&folder, true);
+        assert!(fs::metadata(&folder).unwrap().permissions().readonly());
+        folder
+    }
+
+    #[test]
+    fn delete_with_progress_removes_a_read_only_folder_on_windows() {
+        let tmp = tempdir().unwrap();
+        let folder = make_readonly_folder(tmp.path(), "rofolder");
+        wait_for_delete(&folder);
+        assert!(fs::symlink_metadata(&folder).is_err());
+    }
+
+    #[test]
+    fn delete_with_progress_removes_a_nested_read_only_folder_on_windows() {
+        let tmp = tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        make_readonly_folder(&outer, "rofolder");
+        wait_for_delete(&outer);
+        assert!(fs::symlink_metadata(&outer).is_err());
+    }
+
+    #[test]
+    fn delete_removes_read_only_folders_on_windows() {
+        let tmp = tempdir().unwrap();
+        let top = make_readonly_folder(tmp.path(), "rofolder");
+        let outer = tmp.path().join("outer");
+        let nested = make_readonly_folder(&outer, "rofolder");
+        make_readonly_folder(&nested, "deeper");
+
+        for folder in [&top, &outer] {
+            handle_delete_based_on_type(folder.to_str().unwrap()).unwrap();
+            assert!(fs::symlink_metadata(folder).is_err());
+        }
+    }
+
+    #[test]
+    fn delete_still_refuses_a_read_only_file_on_windows() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("locked.txt");
+        fs::write(&file, "keep").unwrap();
+        set_readonly(&file, true);
+
+        let result = handle_delete_based_on_type(file.to_str().unwrap());
+        let exists = file.exists();
+        set_readonly(&file, false);
+
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("File is read-only"), "{error}");
+        assert!(exists);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[test]
+    fn remove_empty_dir_restores_the_attribute_when_it_fails_on_windows() {
+        let tmp = tempdir().unwrap();
+        let folder = make_readonly_folder(tmp.path(), "rofolder");
+        // The attribute is what stops a plain removal, so the retry path runs.
+        assert_eq!(
+            fs::remove_dir(&folder).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let error = remove_empty_dir(&folder).unwrap_err();
+        let readonly = fs::metadata(&folder).unwrap().permissions().readonly();
+        set_readonly(&folder, false);
+
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(readonly);
+        assert_eq!(
+            fs::read_to_string(folder.join("inside.txt")).unwrap(),
+            "delete"
+        );
     }
 
     #[test]
