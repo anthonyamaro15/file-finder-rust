@@ -65,6 +65,10 @@ pub enum Commands {
         shell: Shell,
     },
     /// Add the shell integration to your shell's config file (zsh or bash)
+    #[cfg_attr(
+        windows,
+        command(about = "Add the shell integration to your shell's config file (PowerShell)")
+    )]
     Setup,
 }
 
