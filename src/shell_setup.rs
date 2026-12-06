@@ -408,6 +408,10 @@ const POLICY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Ask the PowerShell at `exe` for its effective execution policy. A process-scope
 /// policy reaches it through `PSExecutionPolicyPreference`; `envs` adds variables for
 /// it alone. `None` when it fails, prints something else or takes longer than `timeout`.
+///
+/// It starts without `PSModulePath`, so it works out its own. The two editions keep
+/// different folders there, and Windows PowerShell given PowerShell 7's (it is inherited,
+/// e.g. by a terminal opened from PowerShell 7) can't load the module the query needs.
 #[cfg(windows)]
 fn query_execution_policy(
     exe: &Path,
@@ -426,6 +430,7 @@ fn query_execution_policy(
             "Get-ExecutionPolicy",
         ])
         .envs(envs.iter().copied())
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1267,20 +1272,61 @@ mod tests {
             }
         }
 
-        /// PowerShell 7 when installed; its query has been seen to fail, which is "unknown".
+        /// A module folder listed first in `PSModulePath` whose `Get-ExecutionPolicy` can't
+        /// be loaded, as PowerShell 7's can't be by Windows PowerShell.
+        #[test]
+        fn query_execution_policy_ignores_an_inherited_module_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let module = dir.path().join("Microsoft.PowerShell.Security");
+            fs::create_dir(&module).unwrap();
+            fs::write(
+                module.join("Microsoft.PowerShell.Security.psd1"),
+                "@{\r\nModuleVersion = '7.0.0.0'\r\n\
+                 GUID = 'a94c8c7e-9810-47c0-b8af-65089c13a35a'\r\n\
+                 CmdletsToExport = 'Get-ExecutionPolicy'\r\n\
+                 NestedModules = 'Missing.dll'\r\n}\r\n",
+            )
+            .unwrap();
+            let system = PathBuf::from(std::env::var("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0");
+            let module_path = format!(
+                "{};{}",
+                dir.path().display(),
+                system.join("Modules").display()
+            );
+            assert_eq!(
+                query_execution_policy(
+                    &system.join("powershell.exe"),
+                    &[
+                        ("PSModulePath", module_path.as_str()),
+                        ("PSExecutionPolicyPreference", "Restricted"),
+                    ],
+                    TEST_TIMEOUT,
+                ),
+                Some("Restricted")
+            );
+        }
+
+        /// PowerShell 7 when installed. Under Restricted it can't load its own module's
+        /// type file, so `Get-ExecutionPolicy` fails there and the policy is unknown.
         #[test]
         fn query_execution_policy_asks_pwsh_when_installed() {
             let Some(exe) = find_on_path("pwsh") else {
                 return;
             };
-            for policy in ["Restricted", "RemoteSigned"] {
-                let found = query_execution_policy(
+            let query = |policy| {
+                query_execution_policy(
                     &exe,
                     &[("PSExecutionPolicyPreference", policy)],
                     TEST_TIMEOUT,
-                );
-                assert!(found.is_none() || found == Some(policy), "{found:?}");
-            }
+                )
+            };
+            assert_eq!(query("RemoteSigned"), Some("RemoteSigned"));
+            let restricted = query("Restricted");
+            assert!(
+                restricted.is_none() || restricted == Some("Restricted"),
+                "{restricted:?}"
+            );
         }
 
         #[test]
