@@ -354,9 +354,9 @@ fn copy_with(tools: &[&[&str]], text: &str) -> bool {
     })
 }
 
-/// What ff prints after Enter leaves with a path: `first`, then, for a folder in zsh or
-/// bash, how to get Enter to cd there instead. `setup` is the command that loads the
-/// shell's config and whether the config runs `ff init`.
+/// What ff prints after Enter leaves with a path: `first`, then, for a folder in a shell
+/// ff can set up, how to get Enter to cd there instead. `setup` is the command that
+/// loads the shell's config and whether the config runs `ff init`.
 fn with_setup_hint(first: String, setup: Option<(String, bool)>) -> String {
     match setup {
         Some((source, true)) => format!(
