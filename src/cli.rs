@@ -75,6 +75,9 @@ pub enum Shell {
     Zsh,
     /// Bash shell
     Bash,
+    /// PowerShell (Windows PowerShell 5.1 or PowerShell 7)
+    #[cfg(windows)]
+    Powershell,
 }
 
 impl Shell {
@@ -123,6 +126,62 @@ ff() {
     else
         echo "$result"
     fi
+}"#
+            }
+            // ASCII only: Windows PowerShell 5.1 reads a program's output in the console's
+            // code page, so anything else would be garbled when the profile line runs it.
+            #[cfg(windows)]
+            Shell::Powershell => {
+                r#"# ff shell integration for PowerShell. Load it from your profile ($PROFILE) with:
+#   Invoke-Expression (& ff init powershell | Out-String)
+function ff {
+    # The ff program, not this function.
+    $ffExe = Get-Command ff -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -eq $ffExe) {
+        Write-Error 'ff: the ff program was not found on PATH'
+        return
+    }
+
+    # Commands that don't open ff run as they are. -cin is case-sensitive, so -v
+    # isn't taken for -V.
+    $direct = $args.Count -gt 0 -and $args[0] -cin 'init', 'help', 'setup'
+    foreach ($arg in $args) {
+        if ($arg -cin '-h', '--help', '-V', '--version', '--reset-config') { $direct = $true }
+    }
+    if ($direct) {
+        & $ffExe @args
+        return
+    }
+
+    # Run ff with print-path mode (writes the chosen path to $env:FF_RESULT_FILE)
+    $tmp = [System.IO.Path]::GetTempFileName()
+    $previous = $env:FF_RESULT_FILE
+    try {
+        $env:FF_RESULT_FILE = $tmp
+        & $ffExe --print-path @args
+        $result = [System.IO.File]::ReadAllText($tmp)
+    } finally {
+        # Runs on Ctrl+C too. Assigning $null removes a variable that wasn't set before.
+        $env:FF_RESULT_FILE = $previous
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+
+    # Nothing chosen (quit, or ff failed): $LASTEXITCODE stays as ff left it.
+    if ($result -eq '') { return }
+
+    # -LiteralPath: [ ] in a name are wildcards to -Path.
+    if (Test-Path -LiteralPath $result -PathType Container) {
+        Set-Location -LiteralPath $result
+        return
+    }
+    # A file: copy it, or print it when there is no clipboard to copy to.
+    try {
+        Set-Clipboard -Value $result -ErrorAction Stop
+        Write-Output "Path copied: $result"
+    } catch {
+        Write-Output $result
+    }
 }"#
             }
         }
@@ -567,6 +626,376 @@ mod tests {
             assert_eq!(stderr, "", "{shell}");
         }
         assert!(ran > 0, "no bash or zsh to run the function in");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_script_is_ascii_and_uses_private_result_file() {
+        let script = Shell::Powershell.generate_script();
+        assert!(script.is_ascii());
+        assert!(script.contains("[System.IO.Path]::GetTempFileName()"));
+        assert!(script.contains("& $ffExe --print-path @args"));
+        assert!(script.contains("Remove-Item -LiteralPath $tmp"));
+    }
+
+    /// Runs the PowerShell function against a stand-in `ff.cmd`, in every PowerShell
+    /// installed (Windows PowerShell 5.1 as `powershell`, PowerShell 7 as `pwsh`).
+    #[cfg(windows)]
+    mod powershell {
+        use super::Shell;
+        use std::path::{Path, PathBuf};
+
+        /// The stand-in ff: logs its arguments and the result file it was given, prints
+        /// the script for `init`, copies $PICK over the result file (exact bytes) and
+        /// exits with $CODE.
+        const STUB: &str = "@echo off\r\n\
+            set \"FILE=none\"\r\n\
+            if defined FF_RESULT_FILE set \"FILE=%FF_RESULT_FILE%\"\r\n\
+            >>\"%FF_LOG%\" echo [%*] %FILE%\r\n\
+            if \"%~1\"==\"init\" type \"%FF_SCRIPT%\"\r\n\
+            if defined PICK copy /y /b \"%PICK%\" \"%FF_RESULT_FILE%\" >nul\r\n\
+            if defined CODE exit /b %CODE%\r\n\
+            exit /b 0\r\n";
+
+        /// Run before each test body: strict, failing on any error, with a Set-Clipboard
+        /// that never reaches the real clipboard, and the function loaded the way a
+        /// profile loads it.
+        const PREAMBLE: &str = r#"$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+function Set-Clipboard {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] $Value)
+    if ($env:CLIP_FAIL) { throw 'no clipboard here' }
+    [System.IO.File]::WriteAllText($env:FF_CLIP, $Value)
+}
+if ((Get-Command Set-Clipboard).CommandType -ne 'Function') { throw 'Set-Clipboard is not the stand-in' }
+function Write-Report($Line) { [System.IO.File]::AppendAllText($env:FF_REPORT, "$Line`n") }
+Invoke-Expression (& ff init powershell | Out-String)
+"#;
+
+        pub struct Run {
+            pub shell: &'static str,
+            pub stdout: String,
+            /// Lines from Write-Report (UTF-8, unlike PowerShell's stdout)
+            pub report: Vec<String>,
+            /// The stand-in's log: `[arguments] result file`
+            pub log: Vec<String>,
+            pub clip: Option<String>,
+        }
+
+        pub struct Harness {
+            pub dir: tempfile::TempDir,
+        }
+
+        impl Harness {
+            pub fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = dir.path().join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                std::fs::write(bin.join("ff.cmd"), STUB).unwrap();
+                std::fs::write(
+                    dir.path().join("script.txt"),
+                    Shell::Powershell.generate_script(),
+                )
+                .unwrap();
+                Harness { dir }
+            }
+
+            pub fn path(&self, name: &str) -> PathBuf {
+                self.dir.path().join(name)
+            }
+
+            /// Run `body` after the preamble in each PowerShell found; `envs` are set for it.
+            pub fn run(&self, body: &str, envs: &[(&str, &Path)]) -> Vec<Run> {
+                let mut runs = Vec::new();
+                for shell in ["powershell", "pwsh"] {
+                    let Some(exe) = find_on_path(shell) else {
+                        continue;
+                    };
+                    let (log, report, clip) =
+                        (self.path("log"), self.path("report"), self.path("clip"));
+                    for file in [&log, &report, &clip] {
+                        let _ = std::fs::remove_file(file);
+                    }
+                    // Only the stand-in and system tools on PATH, so the real ff is never run.
+                    let system = std::env::var("SystemRoot").unwrap();
+                    let mut command = std::process::Command::new(exe);
+                    command
+                        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                        .arg(encode_command(&format!("{PREAMBLE}{body}")))
+                        .current_dir(self.dir.path())
+                        .env(
+                            "PATH",
+                            format!(r"{};{system}\System32", self.path("bin").display()),
+                        )
+                        .env("FF_LOG", &log)
+                        .env("FF_REPORT", &report)
+                        .env("FF_CLIP", &clip)
+                        .env("FF_SCRIPT", self.path("script.txt"))
+                        .stdin(std::process::Stdio::null());
+                    for name in ["FF_RESULT_FILE", "PICK", "CODE", "CLIP_FAIL"] {
+                        command.env_remove(name);
+                    }
+                    for (name, value) in envs {
+                        command.env(name, value);
+                    }
+                    let out = command.output().unwrap();
+                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(out.status.success(), "{shell}: {stdout}{stderr}");
+                    assert_eq!(stderr, "", "{shell}: {stdout}");
+                    let lines = |path: &Path| {
+                        std::fs::read_to_string(path)
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|line| line.trim_end().to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    runs.push(Run {
+                        shell,
+                        stdout,
+                        report: lines(&report),
+                        log: lines(&log),
+                        clip: std::fs::read_to_string(&clip).ok(),
+                    });
+                }
+                assert!(
+                    !runs.is_empty(),
+                    "no powershell or pwsh to run the function in"
+                );
+                runs
+            }
+        }
+
+        fn find_on_path(name: &str) -> Option<PathBuf> {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(format!("{name}.exe")))
+                .find(|path| path.is_file())
+        }
+
+        /// The script for -EncodedCommand (base64 of UTF-16LE): no script file, which the
+        /// execution policy could block, and no quoting or code page in the way.
+        fn encode_command(script: &str) -> String {
+            const DIGITS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, &b)| n | ((b as u32) << (16 - 8 * i)));
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        out.push(DIGITS[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        }
+
+        /// A file holding `text` as UTF-8 for the stand-in to hand back as the result.
+        pub fn result_file(harness: &Harness, name: &str, text: &str) -> PathBuf {
+            let path = harness.path(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        /// The result file the stand-in was given, from its log line.
+        pub fn logged_result_file(line: &str) -> PathBuf {
+            let (_, file) = line.rsplit_once("] ").unwrap();
+            assert_ne!(file, "none", "{line}");
+            PathBuf::from(file)
+        }
+    }
+
+    /// Quitting changes nothing and keeps ff's status; a chosen folder, even one with
+    /// a space, brackets, `$`, a backtick, an apostrophe and non-ASCII in its name,
+    /// becomes the current location; a missing ff is a clear error.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_function_does_nothing_on_cancel_and_cds_on_a_folder() {
+        let harness = powershell::Harness::new();
+        let plain = harness.path("dest");
+        let odd = harness.path("it's [1] $HOME `n \u{e9}\u{4e2d}");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&odd).unwrap();
+        // ff hands back canonical paths; CI temp folders have short RUNNER~1 names.
+        let plain = crate::utils::paths::canonicalize(&plain).unwrap();
+        let odd = crate::utils::paths::canonicalize(&odd).unwrap();
+        let start = crate::utils::paths::canonicalize(harness.dir.path()).unwrap();
+        let pick_plain = powershell::result_file(&harness, "pick_plain", plain.to_str().unwrap());
+        let pick_odd = powershell::result_file(&harness, "pick_odd", odd.to_str().unwrap());
+
+        let body = r#"Set-Location -LiteralPath $env:START
+ff; Write-Report "cancel=$LASTEXITCODE $((Get-Location).Path)"
+$env:CODE = '3'; ff; Remove-Item Env:CODE
+Write-Report "failed=$LASTEXITCODE $((Get-Location).Path)"
+$env:PICK = $env:PICK_PLAIN; ff; Write-Report "pick=$LASTEXITCODE $((Get-Location).Path)"
+$env:PICK = $env:PICK_ODD; ff; Write-Report "odd=$LASTEXITCODE $((Get-Location).Path)"
+Remove-Item Env:PICK
+$env:PATH = "$env:SystemRoot\System32"
+try { ff } catch { Write-Report "missing=$($_.Exception.Message)" }
+"#;
+        for run in harness.run(
+            body,
+            &[
+                ("START", &start),
+                ("PICK_PLAIN", &pick_plain),
+                ("PICK_ODD", &pick_odd),
+            ],
+        ) {
+            let shell = run.shell;
+            assert_eq!(run.stdout, "", "{shell}");
+            assert_eq!(
+                run.report,
+                [
+                    format!("cancel=0 {}", start.display()),
+                    format!("failed=3 {}", start.display()),
+                    format!("pick=0 {}", plain.display()),
+                    format!("odd=0 {}", odd.display()),
+                    "missing=ff: the ff program was not found on PATH".to_string(),
+                ],
+                "{shell}"
+            );
+        }
+    }
+
+    /// Arguments reach ff after --print-path as they were typed; commands that don't open
+    /// ff (matched case-sensitively) run without --print-path or a result file; loading
+    /// the function again, with it already defined, works.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_function_passes_arguments_and_commands_through() {
+        let harness = powershell::Harness::new();
+        let body = r#"Invoke-Expression (& ff init powershell | Out-String)
+Write-Report "loaded=$((Get-Command ff).CommandType)"
+ff -s x -e nvim --layout miller
+ff -v
+ff Init
+ff x setup
+ff --version
+ff -V
+ff setup
+ff help
+ff -s x --help
+ff -h
+ff --reset-config
+"#;
+        for run in harness.run(body, &[]) {
+            let shell = run.shell;
+            assert_eq!(run.stdout, "", "{shell}");
+            assert_eq!(run.report, ["loaded=Function"], "{shell}");
+            let opened = [
+                "--print-path -s x -e nvim --layout miller",
+                "--print-path -v",
+                "--print-path Init",
+                "--print-path x setup",
+            ];
+            let direct = [
+                "--version",
+                "-V",
+                "setup",
+                "help",
+                "-s x --help",
+                "-h",
+                "--reset-config",
+            ];
+            let log = &run.log;
+            assert_eq!(
+                log.len(),
+                2 + opened.len() + direct.len(),
+                "{shell}: {log:?}"
+            );
+            // Loaded twice: once by the preamble, once again by the body.
+            assert_eq!(log[..2], ["[init powershell] none"; 2], "{shell}");
+            for (line, args) in log[2..].iter().zip(opened) {
+                assert!(line.starts_with(&format!("[{args}] ")), "{shell}: {line}");
+                let file = powershell::logged_result_file(line);
+                assert!(!file.exists(), "{shell}: {} left behind", file.display());
+            }
+            let direct: Vec<String> = direct.iter().map(|args| format!("[{args}] none")).collect();
+            assert_eq!(log[2 + opened.len()..], direct, "{shell}");
+        }
+    }
+
+    /// FF_RESULT_FILE is the caller's again afterwards: unset stays unset, a value is
+    /// kept, whether or not something was chosen; each run gets its own temp file.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_function_restores_ff_result_file() {
+        let harness = powershell::Harness::new();
+        let dest = harness.path("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let dest = crate::utils::paths::canonicalize(&dest).unwrap();
+        let pick = powershell::result_file(&harness, "pick", dest.to_str().unwrap());
+
+        let body = r#"ff; Write-Report "unset=$(Test-Path Env:FF_RESULT_FILE)"
+$env:PICK = $env:PICK_DEST; ff; Remove-Item Env:PICK
+Write-Report "unset=$(Test-Path Env:FF_RESULT_FILE)"
+$env:FF_RESULT_FILE = 'C:\keep [me]'
+ff; Write-Report "set=$env:FF_RESULT_FILE"
+$env:PICK = $env:PICK_DEST; ff; Write-Report "set=$env:FF_RESULT_FILE"
+"#;
+        for run in harness.run(body, &[("PICK_DEST", &pick)]) {
+            let shell = run.shell;
+            assert_eq!(run.stdout, "", "{shell}");
+            assert_eq!(
+                run.report,
+                [
+                    "unset=False",
+                    "unset=False",
+                    r"set=C:\keep [me]",
+                    r"set=C:\keep [me]"
+                ],
+                "{shell}"
+            );
+            let files: Vec<PathBuf> = run.log[1..]
+                .iter()
+                .map(|line| powershell::logged_result_file(line))
+                .collect();
+            assert_eq!(files.len(), 4, "{shell}: {:?}", run.log);
+            for (i, file) in files.iter().enumerate() {
+                assert!(!file.exists(), "{shell}: {} left behind", file.display());
+                assert!(
+                    !files[..i].contains(file),
+                    "{shell}: {} reused",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    /// A chosen file goes to Set-Clipboard (the test's stand-in, never the real one) with
+    /// "Path copied"; when Set-Clipboard fails, only the path is printed.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_function_copies_a_chosen_file() {
+        let harness = powershell::Harness::new();
+        let file = harness.path("notes it's [1].md");
+        std::fs::write(&file, "").unwrap();
+        let file = crate::utils::paths::canonicalize(&file).unwrap();
+        let pick = powershell::result_file(&harness, "pick", file.to_str().unwrap());
+
+        let body = r#"$env:PICK = $env:PICK_FILE
+ff; Write-Report "rc=$LASTEXITCODE"
+$env:CLIP_FAIL = '1'
+ff; Write-Report "rc=$LASTEXITCODE"
+"#;
+        for run in harness.run(body, &[("PICK_FILE", &pick)]) {
+            let shell = run.shell;
+            let file = file.display().to_string();
+            assert_eq!(
+                run.stdout.lines().collect::<Vec<_>>(),
+                [format!("Path copied: {file}"), file.clone()],
+                "{shell}"
+            );
+            assert_eq!(run.report, ["rc=0", "rc=0"], "{shell}");
+            assert_eq!(run.clip.as_deref(), Some(file.as_str()), "{shell}");
+        }
     }
 
     #[test]
