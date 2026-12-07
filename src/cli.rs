@@ -67,7 +67,9 @@ pub enum Commands {
     /// Add the shell integration to your shell's config file (zsh or bash)
     #[cfg_attr(
         windows,
-        command(about = "Add the shell integration to your shell's config file (PowerShell)")
+        command(
+            about = "Add the shell integration to your shell's config file (PowerShell or Git Bash)"
+        )
     )]
     Setup,
 }
@@ -88,50 +90,7 @@ impl Shell {
     /// Generate the shell integration script
     pub fn generate_script(&self) -> &'static str {
         match self {
-            Shell::Zsh | Shell::Bash => {
-                r#"# ff shell integration
-ff() {
-    # Commands that don't open ff run as they are.
-    case "${1-}" in
-        init|help|setup) command ff "$@"; return ;;
-    esac
-    local arg
-    for arg in "$@"; do
-        case "$arg" in
-            -h|--help|-V|--version|--reset-config) command ff "$@"; return ;;
-        esac
-    done
-
-    local tmp result
-    tmp=$(mktemp "${TMPDIR:-/tmp}/ff_result.XXXXXX") || return
-
-    # Run ff with print-path mode (writes selected path to $FF_RESULT_FILE)
-    FF_RESULT_FILE="$tmp" command ff --print-path "$@"
-    local rc=$?
-    result=$(cat "$tmp")
-    rm -f "$tmp"
-
-    # Nothing chosen (quit, or ff failed): fail, so `ff && nvim .` stops here.
-    [[ -n "$result" ]] || return $(( rc ? rc : 1 ))
-
-    if [[ -d "$result" ]]; then
-        cd "$result"
-        return
-    fi
-    # A file: copy it with the first clipboard tool that works, or print it.
-    # The tools stay running to serve the copy, so they must not hold the caller's output.
-    if { command -v pbcopy >/dev/null 2>&1 &&
-        printf '%s' "$result" | LC_CTYPE=UTF-8 pbcopy >/dev/null 2>&1; } ||
-        { command -v wl-copy >/dev/null 2>&1 &&
-            printf '%s' "$result" | wl-copy >/dev/null 2>&1; } ||
-        { command -v xclip >/dev/null 2>&1 &&
-            printf '%s' "$result" | xclip -selection clipboard >/dev/null 2>&1; }; then
-        echo "Path copied: $result"
-    else
-        echo "$result"
-    fi
-}"#
-            }
+            Shell::Zsh | Shell::Bash => POSIX_SCRIPT,
             // ASCII only: Windows PowerShell 5.1 reads a program's output in the console's
             // code page, so anything else would be garbled when the profile line runs it.
             #[cfg(windows)]
@@ -191,6 +150,73 @@ function ff {
         }
     }
 }
+
+/// The zsh and bash function around `$copy`: the lines that copy a chosen file's path
+/// (`$result`) and succeed only when it was copied. Only those differ in Git Bash.
+macro_rules! posix_script {
+    ($copy:literal) => {
+        concat!(
+            r#"# ff shell integration
+ff() {
+    # Commands that don't open ff run as they are.
+    case "${1-}" in
+        init|help|setup) command ff "$@"; return ;;
+    esac
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help|-V|--version|--reset-config) command ff "$@"; return ;;
+        esac
+    done
+
+    local tmp result
+    tmp=$(mktemp "${TMPDIR:-/tmp}/ff_result.XXXXXX") || return
+
+    # Run ff with print-path mode (writes selected path to $FF_RESULT_FILE)
+    FF_RESULT_FILE="$tmp" command ff --print-path "$@"
+    local rc=$?
+    result=$(cat "$tmp")
+    rm -f "$tmp"
+
+    # Nothing chosen (quit, or ff failed): fail, so `ff && nvim .` stops here.
+    [[ -n "$result" ]] || return $(( rc ? rc : 1 ))
+
+    if [[ -d "$result" ]]; then
+        cd "$result"
+        return
+    fi
+"#,
+            $copy,
+            r#"; then
+        echo "Path copied: $result"
+    else
+        echo "$result"
+    fi
+}"#
+        )
+    };
+}
+
+#[cfg(not(windows))]
+const POSIX_SCRIPT: &str = posix_script!(
+    r#"    # A file: copy it with the first clipboard tool that works, or print it.
+    # The tools stay running to serve the copy, so they must not hold the caller's output.
+    if { command -v pbcopy >/dev/null 2>&1 &&
+        printf '%s' "$result" | LC_CTYPE=UTF-8 pbcopy >/dev/null 2>&1; } ||
+        { command -v wl-copy >/dev/null 2>&1 &&
+            printf '%s' "$result" | wl-copy >/dev/null 2>&1; } ||
+        { command -v xclip >/dev/null 2>&1 &&
+            printf '%s' "$result" | xclip -selection clipboard >/dev/null 2>&1; }"#
+);
+
+/// Git Bash on Windows: its /dev/clipboard device puts text on the Windows clipboard
+/// (clip.exe would garble non-ASCII). The braces let `2>/dev/null` hide bash's own
+/// message when the device can't be opened.
+#[cfg(windows)]
+const POSIX_SCRIPT: &str = posix_script!(
+    r#"    # A file: copy it to the Windows clipboard, or print it.
+    if { printf '%s' "$result" >/dev/clipboard; } 2>/dev/null"#
+);
 
 /// Supported editors
 #[derive(Debug, Clone, ValueEnum)]
@@ -504,6 +530,8 @@ mod tests {
             assert!(script.contains(r#"FF_RESULT_FILE="$tmp" command ff --print-path"#));
             assert!(script.contains(r#"rm -f "$tmp""#));
             assert!(!script.contains("/tmp/ff_result"));
+            // bash takes a CR as part of a command (the source may be checked out with CRLF).
+            assert!(!script.contains('\r'));
         }
     }
 
@@ -1000,6 +1028,302 @@ ff; Write-Report "rc=$LASTEXITCODE"
             assert_eq!(run.report, ["rc=0", "rc=0"], "{shell}");
             assert_eq!(run.clip.as_deref(), Some(file.as_str()), "{shell}");
         }
+    }
+
+    /// Runs the bash function in Git for Windows' bash against a stand-in `ff`; the
+    /// tests skip when Git isn't installed.
+    #[cfg(windows)]
+    mod git_bash {
+        use super::Shell;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        /// The stand-in ff, a bash script: logs its arguments and the result file it was
+        /// given, has a Windows program (as the real ff is) copy $PICK over the result
+        /// file, and exits with $CODE.
+        const STUB: &str = "#!/bin/sh\n\
+            { for arg; do printf '<%s>' \"$arg\"; done; printf ' %s\\n' \"${FF_RESULT_FILE-none}\"; } >>\"$FF_LOG\"\n\
+            if [ -n \"${PICK-}\" ]; then write.cmd; fi\n\
+            exit ${CODE:-0}\n";
+
+        /// What the stand-in runs to write the result: logs the result file as a Windows
+        /// program sees it and copies $PICK over it (exact bytes).
+        const WRITE: &str = "@echo off\r\n\
+            >>\"%FF_LOG%\" echo native %FF_RESULT_FILE%\r\n\
+            copy /y /b \"%PICK%\" \"%FF_RESULT_FILE%\" >nul\r\n";
+
+        /// The device the function copies to. The tests put `"$FF_CLIP"` in its place,
+        /// so they never write the real clipboard.
+        const CLIPBOARD: &str = ">/dev/clipboard";
+
+        /// Git for Windows' own bash (`bash` on PATH may be WSL's): in Program Files, or
+        /// next to the `git` on PATH.
+        fn find_git_bash() -> Option<PathBuf> {
+            let program_files = std::env::var_os("ProgramFiles")
+                .map(|dir| PathBuf::from(dir).join(r"Git\usr\bin\bash.exe"));
+            let next_to_git = || {
+                let out = Command::new("git").arg("--exec-path").output().ok()?;
+                // <Git>\<mingw64 or ucrt64>\libexec\git-core
+                let exec_path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+                Some(exec_path.ancestors().nth(3)?.join(r"usr\bin\bash.exe"))
+            };
+            program_files
+                .filter(|bash| bash.is_file())
+                .or_else(|| next_to_git().filter(|bash| bash.is_file()))
+        }
+
+        pub struct Run {
+            pub stdout: String,
+            /// The stand-in's log: `<argument>... result file`, and `native <result file>`
+            /// from the Windows program
+            pub log: Vec<String>,
+        }
+
+        pub struct Harness {
+            pub dir: tempfile::TempDir,
+            bash: PathBuf,
+        }
+
+        impl Harness {
+            /// `None` without Git Bash.
+            pub fn new() -> Option<Self> {
+                let bash = find_git_bash()?;
+                let dir = tempfile::tempdir().unwrap();
+                let bin = dir.path().join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                std::fs::create_dir(dir.path().join("tmp")).unwrap();
+                std::fs::write(bin.join("ff"), STUB).unwrap();
+                std::fs::write(bin.join("write.cmd"), WRITE).unwrap();
+                let script = Shell::Bash.generate_script();
+                assert_eq!(script.matches("/dev/clipboard").count(), 1, "{script}");
+                assert_eq!(script.matches(CLIPBOARD).count(), 1, "{script}");
+                let script = script.replace(CLIPBOARD, r#">"$FF_CLIP""#);
+                std::fs::write(dir.path().join("script.sh"), script).unwrap();
+                Some(Harness { dir, bash })
+            }
+
+            pub fn path(&self, name: &str) -> PathBuf {
+                self.dir.path().join(name)
+            }
+
+            /// Run `body` in bash, strict about unset variables, after loading the function
+            /// the way `eval "$(ff init bash)"` does; `envs` are set for it.
+            pub fn run(&self, body: &str, envs: &[(&str, &Path)]) -> Run {
+                let log = self.path("log");
+                let _ = std::fs::remove_file(&log);
+                let body_file = self.path("body.sh");
+                std::fs::write(
+                    &body_file,
+                    format!("eval \"$(cat \"$FF_SCRIPT\")\"\nset -u\n{body}"),
+                )
+                .unwrap();
+                // Only the stand-in, Git's tools and Windows' on PATH, so the real ff is
+                // never run; this process's environment needn't be a Git Bash one.
+                let system = std::env::var("SystemRoot").unwrap();
+                let mut command = Command::new(&self.bash);
+                command
+                    .args(["--noprofile", "--norc"])
+                    .arg(&body_file)
+                    .current_dir(self.dir.path())
+                    .env(
+                        "PATH",
+                        format!(
+                            r"{};{};{system}\System32",
+                            self.path("bin").display(),
+                            self.bash.parent().unwrap().display()
+                        ),
+                    )
+                    .env("HOME", self.path("home"))
+                    .env("TMPDIR", self.path("tmp"))
+                    // Git Bash's own UTF-8 locale, whatever this process has.
+                    .env("LANG", "C.UTF-8")
+                    .env_remove("LC_ALL")
+                    .env_remove("LC_CTYPE")
+                    .env("FF_LOG", &log)
+                    .env("FF_SCRIPT", self.path("script.sh"))
+                    .env("FF_CLIP", self.path("clip"))
+                    .stdin(std::process::Stdio::null());
+                for name in [
+                    "FF_RESULT_FILE",
+                    "PICK",
+                    "CODE",
+                    "BASH_ENV",
+                    "ENV",
+                    "CDPATH",
+                ] {
+                    command.env_remove(name);
+                }
+                for (name, value) in envs {
+                    command.env(name, value);
+                }
+                let out = command.output().unwrap();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{stdout}{stderr}");
+                assert_eq!(stderr, "", "{stdout}");
+                // The result files, made in $TMPDIR, are all gone.
+                let left: Vec<_> = std::fs::read_dir(self.path("tmp")).unwrap().collect();
+                assert!(left.is_empty(), "{left:?}");
+                Run {
+                    stdout,
+                    log: std::fs::read_to_string(&log)
+                        .unwrap_or_default()
+                        .lines()
+                        .map(|line| line.trim_end().to_string())
+                        .collect(),
+                }
+            }
+        }
+
+        /// A file holding `text` as UTF-8 for the stand-in to hand back as the result.
+        pub fn result_file(harness: &Harness, name: &str, text: &str) -> PathBuf {
+            let path = harness.path(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    /// Quitting without a choice fails and stays put, so `ff && nvim .` stops; a chosen
+    /// folder, given as a Windows path with backslashes, a space, quotes, `$`, a backtick
+    /// and non-ASCII in it, becomes the current folder; the result file reaches the
+    /// Windows program as a Windows path.
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_function_fails_on_cancel_and_cds_on_a_folder() {
+        let Some(harness) = git_bash::Harness::new() else {
+            return;
+        };
+        let plain = harness.path("dest");
+        let odd = harness.path("it's [1] $HOME `n \u{e9}\u{4e2d}");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&odd).unwrap();
+        // ff hands back canonical paths; CI temp folders have short RUNNER~1 names.
+        let plain = crate::utils::paths::canonicalize(&plain).unwrap();
+        let odd = crate::utils::paths::canonicalize(&odd).unwrap();
+        let start = crate::utils::paths::canonicalize(harness.dir.path()).unwrap();
+        let pick_plain = git_bash::result_file(&harness, "pick_plain", plain.to_str().unwrap());
+        let pick_odd = git_bash::result_file(&harness, "pick_odd", odd.to_str().unwrap());
+
+        let body = r#"cd "$START"
+ff && echo ran; echo "cancel=$? $(cygpath -w "$PWD")"
+CODE=3 ff; echo "failed=$? $(cygpath -w "$PWD")"
+PICK="$PICK_PLAIN" ff; echo "pick=$? $(cygpath -w "$PWD")"
+PICK="$PICK_ODD" ff; echo "odd=$? $(cygpath -w "$PWD")"
+"#;
+        let run = harness.run(
+            body,
+            &[
+                ("START", &start),
+                ("PICK_PLAIN", &pick_plain),
+                ("PICK_ODD", &pick_odd),
+            ],
+        );
+        assert_eq!(
+            run.stdout.lines().collect::<Vec<_>>(),
+            [
+                format!("cancel=1 {}", start.display()),
+                format!("failed=3 {}", start.display()),
+                format!("pick=0 {}", plain.display()),
+                format!("odd=0 {}", odd.display()),
+            ]
+        );
+        let log = &run.log;
+        assert_eq!(log.len(), 6, "{log:?}");
+        for line in &log[..2] {
+            assert!(line.starts_with("<--print-path> /"), "{log:?}");
+        }
+        // Each pick: bash's result file, then the same file as the Windows program saw it.
+        for pair in log[2..].chunks(2) {
+            let posix = pair[0].strip_prefix("<--print-path> ").unwrap();
+            let native = pair[1].strip_prefix("native ").unwrap();
+            assert!(posix.starts_with('/'), "{log:?}");
+            assert!(native.chars().nth(1) == Some(':'), "{log:?}");
+            assert_eq!(
+                posix.rsplit('/').next(),
+                native.rsplit(['/', '\\']).next(),
+                "{log:?}"
+            );
+        }
+    }
+
+    /// Arguments reach ff after --print-path as they were typed; commands that don't open
+    /// ff (matched case-sensitively) run without --print-path or a result file.
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_function_passes_arguments_and_commands_through() {
+        let Some(harness) = git_bash::Harness::new() else {
+            return;
+        };
+        let body = r#"ff -s 'C:\My Files' -e nvim --layout miller
+ff -v
+ff Init
+ff x setup
+ff init bash
+ff --version
+ff -V
+ff setup
+ff help
+ff -s x --help
+ff -h
+ff --reset-config
+"#;
+        let run = harness.run(body, &[]);
+        assert_eq!(run.stdout, "");
+        let opened = [
+            r"<--print-path><-s><C:\My Files><-e><nvim><--layout><miller>",
+            "<--print-path><-v>",
+            "<--print-path><Init>",
+            "<--print-path><x><setup>",
+        ];
+        let direct = [
+            "<init><bash>",
+            "<--version>",
+            "<-V>",
+            "<setup>",
+            "<help>",
+            "<-s><x><--help>",
+            "<-h>",
+            "<--reset-config>",
+        ];
+        let log = &run.log;
+        assert_eq!(log.len(), opened.len() + direct.len(), "{log:?}");
+        for (line, args) in log.iter().zip(opened) {
+            let file = line.strip_prefix(&format!("{args} ")).unwrap_or("none");
+            assert!(file.starts_with('/'), "{line}");
+        }
+        let direct: Vec<String> = direct.iter().map(|args| format!("{args} none")).collect();
+        assert_eq!(log[opened.len()..], direct);
+    }
+
+    /// A chosen file is written to the clipboard device (here a stand-in file, never the
+    /// real clipboard) with "Path copied"; when the device can't be opened, only the path
+    /// is printed, without bash's error.
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_function_copies_a_chosen_file() {
+        let Some(harness) = git_bash::Harness::new() else {
+            return;
+        };
+        let file = harness.path("notes it's [1] \u{e9}.md");
+        std::fs::write(&file, "").unwrap();
+        let file = crate::utils::paths::canonicalize(&file).unwrap();
+        let pick = git_bash::result_file(&harness, "pick", file.to_str().unwrap());
+        let no_clipboard = harness.path("missing").join("clip");
+
+        let body = r#"PICK="$PICK_FILE" ff; echo "rc=$?"
+FF_CLIP="$NO_CLIPBOARD" PICK="$PICK_FILE" ff; echo "rc=$?"
+"#;
+        let run = harness.run(
+            body,
+            &[("PICK_FILE", &pick), ("NO_CLIPBOARD", &no_clipboard)],
+        );
+        let file = file.display().to_string();
+        let copied = format!("Path copied: {file}");
+        assert_eq!(
+            run.stdout.lines().collect::<Vec<_>>(),
+            [copied.as_str(), "rc=0", file.as_str(), "rc=0"]
+        );
+        assert_eq!(std::fs::read_to_string(harness.path("clip")).unwrap(), file);
     }
 
     #[test]

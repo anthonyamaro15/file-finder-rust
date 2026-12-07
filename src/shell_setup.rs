@@ -61,20 +61,42 @@ impl ShellConfig {
         })
     }
 
+    /// Git Bash when `$SHELL` is bash (a Windows program sees
+    /// `C:\Program Files\Git\bin\bash.exe`). Git Bash starts bash as a login shell, and
+    /// the `~/.bash_profile` Git creates loads `~/.bashrc`. bash finds it in `$HOME`,
+    /// which can differ from the profile folder `home`, so `home_var` (`HOME`) comes first.
+    #[cfg(windows)]
+    fn detect_git_bash(shell: Option<&str>, home_var: Option<&Path>, home: &Path) -> Option<Self> {
+        let name = Path::new(shell?)
+            .file_name()?
+            .to_str()?
+            .to_ascii_lowercase();
+        if name != "bash" && name != "bash.exe" {
+            return None;
+        }
+        let home = home_var
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(home);
+        Some(Self {
+            name: "bash",
+            rc: home.join(".bashrc"),
+        })
+    }
+
     /// PowerShell from ff's parent process first: a PowerShell started from Git Bash
-    /// inherits `SHELL`. Otherwise `$SHELL`, as on other systems.
+    /// inherits `SHELL`. Otherwise Git Bash from `$SHELL`; no other shell on Windows.
     #[cfg(windows)]
     fn detect_on_windows(
         parent: Option<&Path>,
         documents: Option<&Path>,
         shell: Option<&str>,
+        home_var: Option<&Path>,
         home: &Path,
-        zdotdir: Option<&str>,
     ) -> Option<Self> {
         parent
             .zip(documents)
             .and_then(|(parent, documents)| Self::detect_powershell(parent, documents))
-            .or_else(|| Self::detect(shell, home, zdotdir, false))
+            .or_else(|| Self::detect_git_bash(shell, home_var, home))
     }
 
     /// The user's shell, from this process's environment.
@@ -96,19 +118,25 @@ impl ShellConfig {
     pub fn current() -> Option<Self> {
         let home = dirs::home_dir()?;
         let shell = std::env::var("SHELL").ok();
-        let zdotdir = std::env::var("ZDOTDIR").ok();
+        let home_var = std::env::var_os("HOME").map(PathBuf::from);
         Self::detect_on_windows(
             parent_process_exe().as_deref(),
             dirs::document_dir().as_deref(),
             shell.as_deref(),
+            home_var.as_deref(),
             &home,
-            zdotdir.as_deref(),
         )
     }
 
     #[cfg(windows)]
     fn is_powershell(&self) -> bool {
         self.name == POWERSHELL
+    }
+
+    /// Git Bash: the only bash ff detects on Windows.
+    #[cfg(windows)]
+    fn is_git_bash(&self) -> bool {
+        self.name == "bash"
     }
 
     pub fn init_line(&self) -> String {
@@ -121,6 +149,12 @@ impl ShellConfig {
 
     /// The config file as shown to the user, with `~` for home.
     pub fn rc_shown(&self) -> String {
+        // Git Bash's is `$HOME/.bashrc` by construction, and a path with backslashes
+        // can't be typed after `source` there, so this also makes `source ~/.bashrc`.
+        #[cfg(windows)]
+        if self.is_git_bash() {
+            return "~/.bashrc".to_string();
+        }
         replace_home_with_tilde(&self.rc.to_string_lossy())
     }
 
@@ -174,6 +208,7 @@ impl ShellConfig {
             Some('\n') => "\n",
             Some(_) => "\n\n",
         };
+        // LF on Windows too: bash would take a CR as part of the command.
         write!(file, "{gap}{INTEGRATION_COMMENT}\n{}\n", self.init_line())?;
         Ok(true)
     }
@@ -500,9 +535,10 @@ fn runs_ff_init(text: &str) -> bool {
 #[cfg(not(windows))]
 const FF_INIT_CALLS: [&str; 2] = ["ff init zsh", "ff init bash"];
 #[cfg(windows)]
-const FF_INIT_CALLS: [&str; 4] = [
+const FF_INIT_CALLS: [&str; 5] = [
     "ff init zsh",
     "ff init bash",
+    "ff.exe init bash",
     "ff init powershell",
     "ff.exe init powershell",
 ];
@@ -623,9 +659,10 @@ const NO_SHELL_MESSAGE: &str =
      eval \"$(ff init bash)\"   # ~/.bashrc";
 #[cfg(windows)]
 const NO_SHELL_MESSAGE: &str =
-    "ff: setup supports PowerShell. Run \"ff setup\" from PowerShell, or add this line \
-     to your PowerShell profile ($PROFILE):\n  \
-     Invoke-Expression (& ff init powershell | Out-String)";
+    "ff: setup supports PowerShell and Git Bash. Run \"ff setup\" from one of them, or add \
+     the line to its config yourself:\n  \
+     Invoke-Expression (& ff init powershell | Out-String)   # PowerShell: $PROFILE\n  \
+     eval \"$(ff init bash)\"   # Git Bash: ~/.bashrc";
 
 /// `ff setup`: add the shell integration without asking. Returns the exit code.
 pub fn run_setup() -> i32 {
@@ -903,26 +940,25 @@ mod tests {
             let documents = Path::new(r"C:\Users\u\Documents");
             let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
             let cargo = Path::new(r"C:\Users\u\.cargo\bin\cargo.exe");
+            let git_bash = r"C:\Program Files\Git\bin\bash.exe";
             let detect = |parent, documents, shell| {
-                ShellConfig::detect_on_windows(parent, documents, shell, home, None)
+                ShellConfig::detect_on_windows(parent, documents, shell, None, home)
             };
 
-            let found = detect(Some(pwsh), Some(documents), Some("/usr/bin/bash")).unwrap();
+            let found = detect(Some(pwsh), Some(documents), Some(git_bash)).unwrap();
             assert_eq!(found.name, POWERSHELL);
             assert_eq!(
                 found.rc,
                 documents.join(r"PowerShell\Microsoft.PowerShell_profile.ps1")
             );
 
-            // Not PowerShell, or no Documents folder: $SHELL as today.
-            let bash = detect(Some(cargo), Some(documents), Some("/usr/bin/bash")).unwrap();
+            // Not PowerShell, or no Documents folder: Git Bash from $SHELL.
+            let bash = detect(Some(cargo), Some(documents), Some(git_bash)).unwrap();
             assert_eq!((bash.name, bash.rc), ("bash", home.join(".bashrc")));
             let bash = detect(Some(pwsh), None, Some("/usr/bin/bash")).unwrap();
             assert_eq!(bash.name, "bash");
-            assert_eq!(
-                detect(None, Some(documents), Some("zsh")).unwrap().name,
-                "zsh"
-            );
+            // No other shell on Windows.
+            assert_eq!(detect(None, Some(documents), Some("zsh")), None);
             assert_eq!(detect(Some(cargo), Some(documents), None), None);
         }
 
@@ -1217,23 +1253,19 @@ mod tests {
         }
 
         #[test]
-        fn setup_without_a_shell_names_powershell_and_its_line() {
+        fn setup_without_a_shell_names_powershell_and_git_bash_and_their_lines() {
             let (code, message) = setup(None, None);
             assert_eq!(code, 1);
-            assert!(
-                message.contains("ff: setup supports PowerShell."),
-                "{message}"
+            assert_eq!(
+                message.lines().collect::<Vec<_>>(),
+                [
+                    "ff: setup supports PowerShell and Git Bash. Run \"ff setup\" from one of \
+                     them, or add the line to its config yourself:",
+                    &format!("  {LINE}   # PowerShell: $PROFILE"),
+                    "  eval \"$(ff init bash)\"   # Git Bash: ~/.bashrc",
+                ]
             );
-            assert!(
-                message.contains("Run \"ff setup\" from PowerShell"),
-                "{message}"
-            );
-            assert!(message.contains("($PROFILE)"), "{message}");
-            assert!(message.ends_with(&format!("\n  {LINE}")), "{message}");
-            assert!(
-                !message.contains("zsh") && !message.contains("bash"),
-                "{message}"
-            );
+            assert!(!message.contains("zsh"), "{message}");
         }
 
         #[test]
@@ -1336,6 +1368,161 @@ mod tests {
                 query_execution_policy(&dir.path().join("powershell.exe"), &[], TEST_TIMEOUT),
                 None
             );
+        }
+    }
+
+    /// Git Bash, the bash ff sets up on Windows.
+    #[cfg(windows)]
+    mod git_bash {
+        use super::*;
+
+        fn bash_in(dir: &Path) -> ShellConfig {
+            ShellConfig {
+                name: "bash",
+                rc: dir.join(".bashrc"),
+            }
+        }
+
+        #[test]
+        fn detect_git_bash_from_the_shell_file_name() {
+            let home = Path::new(r"C:\Users\u");
+            for shell in [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\BASH.EXE",
+                r"D:\PortableGit\bin\Bash.exe",
+                "/usr/bin/bash",
+                "/bin/bash.exe",
+                "bash",
+            ] {
+                assert_eq!(
+                    ShellConfig::detect_git_bash(Some(shell), None, home),
+                    Some(bash_in(home)),
+                    "{shell}"
+                );
+            }
+            for other in [
+                r"C:\msys64\usr\bin\zsh.exe",
+                "/usr/bin/zsh",
+                r"C:\Windows\System32\cmd.exe",
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                r"C:\tools\bash.exe.bak",
+                r"C:\tools\rbash.exe",
+                "",
+            ] {
+                assert_eq!(
+                    ShellConfig::detect_git_bash(Some(other), None, home),
+                    None,
+                    "{other}"
+                );
+            }
+            assert_eq!(ShellConfig::detect_git_bash(None, None, home), None);
+        }
+
+        #[test]
+        fn git_bash_config_is_in_home_when_it_is_set() {
+            let profile = Path::new(r"C:\Users\u");
+            let home = Path::new(r"D:\home\u");
+            let shell = Some(r"C:\Program Files\Git\bin\bash.exe");
+            let rc = |home_var| {
+                ShellConfig::detect_git_bash(shell, home_var, profile)
+                    .unwrap()
+                    .rc
+            };
+            assert_eq!(rc(Some(home)), home.join(".bashrc"));
+            assert_eq!(rc(None), profile.join(".bashrc"));
+            assert_eq!(rc(Some(Path::new(""))), profile.join(".bashrc"));
+            // Through the PowerShell check, which doesn't apply.
+            let cargo = Path::new(r"C:\Users\u\.cargo\bin\cargo.exe");
+            assert_eq!(
+                ShellConfig::detect_on_windows(
+                    Some(cargo),
+                    Some(Path::new(r"C:\Users\u\Documents")),
+                    shell,
+                    Some(home),
+                    profile
+                ),
+                Some(bash_in(home))
+            );
+        }
+
+        /// A Windows path with backslashes can't be typed after `source` in Git Bash.
+        #[test]
+        fn git_bash_line_reload_command_and_shown_path() {
+            for rc in [r"C:\Users\u\.bashrc", r"D:\My Home\.bashrc"] {
+                let shell = ShellConfig {
+                    name: "bash",
+                    rc: PathBuf::from(rc),
+                };
+                assert_eq!(shell.init_line(), "eval \"$(ff init bash)\"");
+                assert_eq!(shell.rc_shown(), "~/.bashrc");
+                assert_eq!(shell.source_command(), "source ~/.bashrc");
+            }
+        }
+
+        #[test]
+        fn git_bash_question_and_setup_show_the_bash_path_and_command() {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("My Home");
+            fs::create_dir(&home).unwrap();
+            let shell = bash_in(&home);
+            let marker = dir.path().join("config").join("shell_setup_declined");
+
+            let mut out = Vec::new();
+            assert!(ask(&shell, &mut "y\n".as_bytes(), &mut out, &marker).unwrap());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "ff can take your shell into the folder you pick. That needs one line in \
+                 ~/.bashrc:\n  eval \"$(ff init bash)\"\nAdd it now? [Y/n] Added the ff shell \
+                 integration to ~/.bashrc.\n\
+                 This terminal started before that line existed, so load it first:\n  \
+                 source ~/.bashrc   (or open a new terminal), then run ff.\n"
+            );
+            assert_eq!(
+                setup(Some(&shell), None),
+                (
+                    0,
+                    "~/.bashrc already has the ff shell integration. If Enter doesn't take you \
+                     to the folder, run: source ~/.bashrc   (or open a new terminal)"
+                        .to_string()
+                )
+            );
+        }
+
+        /// bash reads a CR at the end of a line as part of the command.
+        #[test]
+        fn add_integration_writes_lf_line_endings_to_bashrc() {
+            let dir = tempfile::tempdir().unwrap();
+            let shell = bash_in(dir.path());
+            let added = format!("{INTEGRATION_COMMENT}\neval \"$(ff init bash)\"\n");
+
+            assert!(shell.add_integration().unwrap());
+            assert_eq!(fs::read(&shell.rc).unwrap(), added.as_bytes());
+
+            fs::write(&shell.rc, "alias ll='ls -l'").unwrap();
+            assert!(shell.add_integration().unwrap());
+            assert!(!shell.add_integration().unwrap());
+            assert_eq!(
+                fs::read(&shell.rc).unwrap(),
+                format!("alias ll='ls -l'\n\n{added}").as_bytes()
+            );
+        }
+
+        #[test]
+        fn runs_ff_init_sees_the_git_bash_line() {
+            for it in [
+                "eval \"$(ff init bash)\"",
+                "eval \"$(ff.exe init bash)\"",
+                "eval \"$(/c/tools/ff.exe init bash)\"",
+                "eval \"$(C:/tools/ff.exe init bash)\"",
+            ] {
+                assert!(runs_ff_init(it), "{it:?}");
+            }
+            for not_it in [
+                "# eval \"$(ff.exe init bash)\"",
+                "eval \"$(my-ff.exe init bash)\"",
+            ] {
+                assert!(!runs_ff_init(not_it), "{not_it:?}");
+            }
         }
     }
 }
