@@ -8,7 +8,8 @@ use simplelog::*;
 use std::fs::File;
 
 /// Initialize logging. Never logs to the terminal, since the TUI owns stdout.
-/// By default, warn-level logs go to `~/.config/ff/ff.log`, truncated on each start.
+/// By default, warn-level logs go to `ff.log` in the config dir (`~/.config/ff`, or
+/// `%APPDATA%\ff` on Windows), truncated on each start.
 /// Set FF_LOG_TO_FILE=1 to enable debug logging to debug.log.
 /// If the log file can't be created, no logger is installed.
 pub fn init() {
@@ -26,7 +27,7 @@ pub fn init() {
             )]);
         }
     } else if let Some(log_file) = default_log_file() {
-        // Default: warn level to ~/.config/ff/ff.log
+        // Default: warn level to <config dir>/ff.log
         let _ = WriteLogger::init(LevelFilter::Warn, Config::default(), log_file);
     }
 }

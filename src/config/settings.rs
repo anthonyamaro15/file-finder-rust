@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::get_config_dir;
 use crate::config::keymap::KeymapSettings;
+use crate::config::{config_dir_in, get_config_dir};
 use crate::errors::{AppError, AppResult};
 use crate::utils::paths::canonicalize;
 
@@ -136,7 +136,10 @@ impl Default for Settings {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
         });
 
-        let config_dir = home_dir.join(".config").join("ff");
+        // Without one, ff's folder goes in the current directory, so this can't fail.
+        let config_dir = get_config_dir().unwrap_or_else(|_| {
+            config_dir_in(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        });
 
         Self {
             // The Desktop where there is one (the XDG one may be localized), else home.
@@ -148,8 +151,11 @@ impl Default for Settings {
                 .display()
                 .to_string(),
             root_dir: home_dir.display().to_string(),
-            cache_directory: format!("{}/cache_directory.json", config_dir.display()),
-            settings_path: format!("{}/settings.toml", config_dir.display()),
+            cache_directory: config_dir
+                .join("cache_directory.json")
+                .display()
+                .to_string(),
+            settings_path: config_dir.join("settings.toml").display().to_string(),
             ignore_directories: vec![
                 "node_modules".to_string(),
                 "bower_components".to_string(),
@@ -436,6 +442,40 @@ show_borders = true
         assert_eq!(bound("i"), Some(Action::SearchCurrent));
         assert_eq!(bound("q"), Some(Action::Quit));
         assert_eq!(bindings.ignored.len(), 2);
+    }
+
+    #[test]
+    fn the_default_index_and_settings_paths_sit_in_the_config_dir() {
+        let defaults = Settings::default();
+        let config_dir = get_config_dir().unwrap();
+        assert_eq!(
+            PathBuf::from(&defaults.cache_directory),
+            config_dir.join("cache_directory.json")
+        );
+        assert_eq!(
+            PathBuf::from(&defaults.settings_path),
+            config_dir.join("settings.toml")
+        );
+        // Written with the platform's own separator.
+        #[cfg(windows)]
+        assert!(
+            !defaults.cache_directory.contains('/') && !defaults.settings_path.contains('/'),
+            "{} {}",
+            defaults.cache_directory,
+            defaults.settings_path
+        );
+        #[cfg(not(windows))]
+        {
+            let home = dirs::home_dir().unwrap();
+            assert_eq!(
+                defaults.cache_directory,
+                format!("{}/.config/ff/cache_directory.json", home.display())
+            );
+            assert_eq!(
+                defaults.settings_path,
+                format!("{}/.config/ff/settings.toml", home.display())
+            );
+        }
     }
 
     #[test]
